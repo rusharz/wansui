@@ -1,0 +1,580 @@
+/// Draws the screen.
+namespace wansui
+
+priv fn colour(c: u32) -> terminal.Color { if c == PLAIN { terminal.Color.Default } else { terminal.hex_color(c) } }
+priv fn ink(fg: u32, bold: bool = false, bg: u32 = PLAIN) -> terminal.Style { terminal.style_full(colour(fg), colour(bg), if bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }) }
+
+/// Draws `s` in at most `w` cells.
+pub fn put(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    if y >= g.rows || x >= g.cols || w == 0 { return }
+    let _ = terminal.put_str_clipped(mut g, x, y, std.num.min(w, g.cols - x), s, st)
+}
+
+/// The same, ending in … where it does not fit.
+priv fn put_fit(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) { put(mut g, x, y, w, ui.tokens.fit(s, w, .Right), st) }
+priv fn put_right(mut g: terminal.Grid, end: u64, y: u64, s: str, st: terminal.Style) { let w = wide(s); if end >= w { put(mut g, end - w, y, w, s, st) } }
+priv fn put_middle(mut g: terminal.Grid, y: u64, s: str, st: terminal.Style) { put(mut g, less(g.cols, wide(s)) / 2, y, g.cols, s, st) }
+priv fn paint(mut g: terminal.Grid, r: Rect, bg: u32) { terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), ink(PLAIN, false, bg)) }
+
+priv fn put_spans(mut g: terminal.Grid, x: u64, y: u64, w: u64, spans: Vec<Span>, under: u32) {
+    let at: u64 = 0
+    for s in spans {
+        if at >= w { return }
+        put(mut g, x + at, y, w - at, s.s, ink(s.fg, s.bold, if s.bg == PLAIN { under } else { s.bg }))
+        at += wide(s.s)
+    }
+}
+
+/// The areas of the main screen; one without room is empty.
+@derive(Copy, Eq)
+pub struct Areas { pub list: Rect, pub talk: Rect, pub info: Rect }
+
+pub fn App.areas(a: App, cols: u64, rows: u64) -> Areas {
+    let h = less(rows, 4)
+    let none = Rect {}
+    // One thing at a time in a narrow window.
+    if cols < 72 {
+        let all = Rect { x: 1, y: 2, w: less(cols, 2), h }
+        return if a.focus == .List { Areas { list: all, talk: none, info: none } } else { Areas { list: none, talk: all, info: none } }
+    }
+    // Whatever the layout, there is a list while it has the keys.
+    let list_w = if a.layout == 0 || a.focus == .List { std.num.clamp(cols * 28 / 100, 26, 42) } else { 0 }
+    let info_w: u64 = if a.layout < 2 && less(cols, list_w) >= 88 { 26 } else { 0 }
+    let x = 1 + if list_w > 0 { list_w + 3 } else { 0 }
+    let talk_w = less(cols, x + 1 + if info_w > 0 { info_w + 3 } else { 0 })
+    Areas {
+        list: if list_w > 0 { Rect { x: 1, y: 2, w: list_w, h } } else { none }
+        talk: Rect { x, y: 2, w: talk_w, h }
+        info: if info_w > 0 { Rect { x: x + talk_w + 3, y: 2, w: info_w, h } } else { none }
+    }
+}
+
+pub fn App.draw(mut a: App, mut g: terminal.Grid) {
+    a.zones = []
+    a.album.start()
+    terminal.hide_cursor(mut g)
+    terminal.clear_rect(mut g, terminal.rect(0, 0, g.cols, g.rows), terminal.default_style())
+    if g.cols < 20 || g.rows < 8 { put(mut g, 0, 0, g.cols, "too small", ink(DIM)); return }
+    if !(a.screen is .Main) { a.draw_link(mut g); a.draw_note(mut g, ""); return }
+    if a.over is .Picture(id) { a.draw_big(mut g, id); return }
+    let r = a.areas(g.cols, g.rows)
+    put(mut g, 1, 0, 10, "wansui", ink(ACCENT, true))
+    put_right(mut g, g.cols - 1, 0, a.my_name, ink(PLAIN, true))
+    put_right(mut g, less(g.cols, wide(a.my_name) + 2), 0, "●", ink(if a.online { GREEN } else { ACCENT }))
+    if r.list.w > 0 { a.draw_list(mut g, r.list) }
+    if r.talk.w > 0 { a.draw_talk(mut g, r.talk) }
+    if r.info.w > 0 { a.draw_info(mut g, r.info) }
+    let hints = if a.searching && a.focus == .List { "↑↓ pick  enter open  esc stop" } else {
+        match a.focus {
+            .List => if a.in_archive { "enter open  esc all chats  ? keys  q quit" } else { "enter open  / search  n notifications  ? keys  q quit" }
+            .Chat => "enter write  ↑↓ pick  r answer  e react  / search  ? keys  esc back"
+            .Input => "enter send  alt-enter new line  esc stop"
+        }
+    }
+    a.draw_note(mut g, hints)
+    a.draw_over(mut g)
+}
+
+priv fn App.draw_note(mut a: App, mut g: terminal.Grid, hints: str) {
+    let y = g.rows - 1
+    let room = less(g.cols, 2)
+    if !a.note.is_empty() { put_fit(mut g, 1, y, room, a.note, ink(PLAIN)) }
+    let used = if a.note.is_empty() { 0 } else { std.num.min(wide(a.note), room) + 3 }
+    if used + wide(hints) <= room { put_right(mut g, g.cols - 1, y, hints, ink(DIM)) }
+}
+
+// ---- linking ----
+
+priv fn App.draw_link(mut a: App, mut g: terminal.Grid) {
+    let mid = g.rows / 2
+    match a.screen.clone() {
+        .Methods(n) => {
+            put_middle(mut g, less(mid, 4), "wansui", ink(ACCENT, true))
+            put_middle(mut g, less(mid, 2), "Link this computer to your WhatsApp", ink(PLAIN))
+            let ways: [str; 2] = ["1  Scan a QR code", "2  Use your phone number"]
+            for i in 0..2u64 {
+                let x = less(g.cols, 28) / 2
+                let y = mid + i
+                let s = "${if n == i { "›" } else { " " }} ${ways[i]}"
+                put(mut g, x, y, 28, s, ink(if n == i { ACCENT } else { PLAIN }, n == i))
+                a.zones.push(Zone { rect: Rect { x, y, w: 28, h: 1 }, hit: .Method(i) })
+            }
+            put_middle(mut g, mid + 3, "enter chooses  q quits", ink(DIM))
+        }
+        .Phone => {
+            put_middle(mut g, less(mid, 2), "Your number, with the country code", ink(PLAIN))
+            let x = less(g.cols, 26) / 2
+            paint(mut g, Rect { x, y: mid, w: 26, h: 1 }, FIELD)
+            put(mut g, x + 1, mid, 24, if a.phone.text.is_empty() { "+62 812 3456 7890" } else { a.phone.text }, ink(if a.phone.text.is_empty() { DIM } else { PLAIN }, false, FIELD))
+            terminal.set_cursor(mut g, x + 1 + std.num.min(wide(a.phone.text[..a.phone.at]), 24), mid, true)
+            put_middle(mut g, mid + 2, "enter asks for a code  esc back", ink(DIM))
+        }
+        .Code(code) => {
+            put_middle(mut g, less(mid, 2), code, ink(ACCENT, true))
+            put_middle(mut g, mid, "WhatsApp on your phone → Linked devices → Link a device", ink(PLAIN))
+            put_middle(mut g, mid + 1, "→ Link with phone number instead, and type this code", ink(PLAIN))
+        }
+        .Qr(link) => a.draw_qr(mut g, link)
+        .Linking => put_middle(mut g, mid, "asking WhatsApp…", ink(DIM))
+        .Starting => put_middle(mut g, mid, "connecting…", ink(DIM))
+        .Main => ()
+    }
+}
+
+/// The colour of a square of the code, counted from two outside its corner.
+priv fn square(q: Qr, x: u64, y: u64) -> u32 { if x >= 2 && y >= 2 && x - 2 < q.size && y - 2 < q.size && q.at(x - 2, y - 2) { 0x000000 } else { 0xFFFFFF } }
+
+priv fn App.draw_qr(mut a: App, mut g: terminal.Grid, link: str) {
+    let .Some(q) = qr_code(link) else { a.say("this code can't be drawn; use your phone number"); return }
+    // Two light squares around it, and two rows of the code in each row of cells.
+    let side = q.size + 4
+    let tall = (side + 1) / 2
+    if side > g.cols || tall + 3 > g.rows {
+        put_middle(mut g, g.rows / 2, "Make the window at least $side × ${tall + 3} for the QR code (it is ${g.cols} × ${g.rows}).", ink(PLAIN))
+        return
+    }
+    let (x0, y0) = ((g.cols - side) / 2, (g.rows - 2 - tall) / 2)
+    for y in 0..tall { for x in 0..side {
+        put(mut g, x0 + x, y0 + y, 1, "▀", ink(square(q, x, y * 2), false, square(q, x, y * 2 + 1)))
+    } }
+    put_middle(mut g, y0 + tall, "WhatsApp on your phone → Linked devices → Link a device", ink(PLAIN))
+}
+
+// ---- the list ----
+
+priv fn initials(name: str) -> str {
+    let out = ""
+    for w in name.split(" ") {
+        for c in w.chars() {
+            let u: u32 = c
+            // Letters and digits of any script; no signs or emoji.
+            if (u >= '0' && u <= '9') || (u | 32) >= 'a' && (u | 32) <= 'z' || (u >= 0xC0 && u < 0x2000) || (u >= 0x3040 && u < 0xD7A4) { out.push(std.text.upper(std.text.from_scalar(u))); break }
+            break
+        }
+        if wide(out) >= 2 { break }
+    }
+    out
+}
+
+/// A picture of someone, or a tile with their initials.
+priv fn App.draw_face(mut a: App, mut g: terminal.Grid, file: str, name: str, slot: Slot, x: u64, y: u64, w: u64, h: u64, from: u64, to: u64) {
+    if a.album.graphics {
+        a.want(file)
+        if a.faces.get_cloned(file) is .Some(path) { if a.album.find(path) is .Some(i) { a.album.draw(mut g, i, slot, x, y, w, h, from, to); return } }
+    }
+    let bg = name_colour(name)
+    paint(mut g, Rect { x, y, w, h: to - from }, bg)
+    let s = initials(name)
+    let row = (h - 1) / 2
+    if row >= from && row < to { put(mut g, x + less(w, wide(s)) / 2, y + row - from, w, s, ink(0xFFFFFF, true, bg)) }
+}
+
+priv fn Section.name(s: Section) -> str { match s { .Archive => "", .Archived => "archived", .Pinned => "pinned", .Chats => "chats", .Channels => "channels", .People => "people", .Groups => "groups", .Messages => "messages", .Files => "files" } }
+
+/// Whether a section starts here that has a name to show.
+priv fn heads(rows: Vec<Row>, i: u64) -> bool { !rows[i].section.name().is_empty() && (i == 0 || rows[i].section != rows[i - 1].section) }
+
+priv fn App.draw_list(mut a: App, mut g: terminal.Grid, r: Rect) {
+    a.zones.push(Zone { rect: r, hit: .List })
+    let (top, h) = (r.y, r.h)
+    if a.searching || !a.search.is_blank() {
+        paint(mut g, Rect { x: r.x, y: top, w: r.w, h: 1 }, FIELD)
+        put(mut g, r.x, top, 2, "/", ink(ACCENT, false, FIELD))
+        put(mut g, r.x + 2, top, r.w - 2, a.search.text, ink(PLAIN, false, FIELD))
+        if a.searching { terminal.set_cursor(mut g, r.x + 2 + std.num.min(wide(a.search.text[..a.search.at]), r.w - 3), top, true) }
+        top += 1
+        h = less(h, 1)
+    }
+    let rows = a.rows()
+    if rows.is_empty() {
+        let why = if !a.search.is_blank() { if a.found_note.is_empty() { "nothing found" } else { a.found_note.clone() } } else { "No chats yet. After linking, your phone sends them within a few minutes." }
+        let y = top + 1
+        for l in wrapped(why, r.w) { put(mut g, r.x, y, r.w, l, ink(DIM)); y += 1 }
+        return
+    }
+    let at = a.row_at(rows)
+    // Two lines a row, and one over each section.
+    let place: Vec<u64> = []
+    let line: u64 = 0
+    for i in 0..rows.len() {
+        if heads(rows, i) { line += 1 }
+        place.push(line)
+        line += 2
+    }
+    let first = if at == 0 { 0 } else { place[at] }
+    a.list_top = std.num.min(a.list_top, less(line, h))
+    if first < a.list_top { a.list_top = first }
+    if place[at] + 2 > a.list_top + h { a.list_top = place[at] + 2 - h }
+    terminal.push_clip(mut g, terminal.rect(0, top, r.x + r.w, h))
+    for i in 0..rows.len() {
+        if place[i] + 2 <= a.list_top { continue }
+        if place[i] >= a.list_top + h + 1 { break }
+        if heads(rows, i) && place[i] >= a.list_top + 1 {
+            let y = top + place[i] - 1 - a.list_top
+            put(mut g, r.x, y, r.w, "─ ${rows[i].section.name()} ", ink(DIM))
+            let used = wide(rows[i].section.name()) + 3
+            for x in used..r.w { put(mut g, r.x + x, y, 1, "─", ink(DIM)) }
+        }
+        // Rows half out of sight are left out.
+        if place[i] < a.list_top || place[i] + 2 > a.list_top + h { continue }
+        a.draw_row(mut g, Rect { x: r.x, y: top + place[i] - a.list_top, w: r.w, h: 2 }, rows[i], i == at)
+    }
+    terminal.pop_clip(mut g)
+}
+
+/// The text, or as many shaded cells: the words' lengths stay, what they say does not.
+pub fn veil(s: str, on: bool) -> str {
+    if !on { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        let cl = s[at..next].clone()
+        if cl == " " { out.push(cl) } else { for _ in 0..wide(cl) { out.push("░") } }
+        at = next
+    }
+    out
+}
+
+/// The picture of a row in the list, or only grey when it is not to be seen.
+priv fn App.draw_row_face(mut a: App, mut g: terminal.Grid, r: Rect, file: str, name: str, hidden: bool) {
+    if hidden { paint(mut g, Rect { x: r.x, y: r.y, w: 4, h: 2 }, 0x3A3A44) } else { a.draw_face(mut g, file, name, .Face, r.x, r.y, 4, 2, 0, 2) }
+}
+
+priv fn App.draw_row(mut a: App, mut g: terminal.Grid, r: Rect, row: Row, on: bool) {
+    let bg = if on { PICKED } else { PLAIN }
+    if on {
+        paint(mut g, r, bg)
+        for y in r.y..r.y + 2 { put(mut g, r.x - 1, y, 1, "▌", ink(if a.focus == .List { ACCENT } else { DIM })) }
+    }
+    let key = a.row_key(row)
+    a.zones.push(Zone { rect: r, hit: .Row(key) })
+    let (x, w) = (r.x + 5, less(r.w, 5))
+    // The row the user is on can be read.
+    let seen = on && a.focus == .List
+    let (no_text, no_name) = (a.blur != .Off && !seen, a.blur == .All && !seen)
+    if row.kind == .Archive {
+        let (n, new) = (0u64, 0u64)
+        for c in a.chats { if a.is_archived(c.id) { n += 1; if c.unread > 0 { new += 1 } } }
+        put(mut g, r.x + 1, r.y, 2, "▤", ink(DIM, false, bg))
+        put(mut g, x, r.y, w, "Archived", ink(PLAIN, true, bg))
+        put_fit(mut g, x, r.y + 1, w, "$n chat${if n == 1 { "" } else { "s" }}${if new > 0 { ", $new unread" } else { "" }}", ink(DIM, false, bg))
+        return
+    }
+    if row.kind == .Found {
+        let f = a.found[row.at].clone()
+        let title = if f.title.is_empty() { f.chat.clone() } else { f.title.clone() }
+        a.draw_row_face(mut g, r, "p:${f.chat}", title, no_name)
+        let time = if f.when.day > 0 { f.when.short(a.today) } else { "" }
+        put_right(mut g, r.x + r.w, r.y, time, ink(DIM, false, bg))
+        put_fit(mut g, x, r.y, less(w, wide(time) + 1), veil(title, no_name), ink(PLAIN, true, bg))
+        put_fit(mut g, x, r.y + 1, w, veil(f.sub, no_text), ink(DIM, false, bg))
+        return
+    }
+    let c = a.chats[row.at].clone_head()
+    a.draw_row_face(mut g, r, c.photo, c.title, no_name)
+    let time = if c.last_when.day > 0 { c.last_when.short(a.today) } else { "" }
+    put_right(mut g, r.x + r.w, r.y, time, ink(DIM, false, bg))
+    let used = wide(time) + 1
+    if c.unread > 0 { let s = "● ${c.unread}"; put_right(mut g, less(r.x + r.w, used + 1), r.y, s, ink(ACCENT, false, bg)); used += wide(s) + 2 }
+    put_fit(mut g, x, r.y, less(w, used), veil(c.title, no_name), ink(PLAIN, true, bg))
+    let doing = a.doing_in(c.id)
+    if !doing.is_empty() { put_fit(mut g, x, r.y + 1, w, veil(doing, no_name), ink(GREEN, false, bg)); return }
+    if !c.draft.is_empty() && a.open != c.id { put_fit(mut g, x, r.y + 1, w, "draft: ${veil(c.draft.replace("\n", " "), no_text)}", ink(ACCENT, false, bg)); return }
+    let last = if c.last_mine { "Me: ${c.last_text}" } else if c.is_group() && !c.last_from.is_empty() { "${c.last_from}: ${c.last_text}" } else { c.last_text.clone() }
+    put_fit(mut g, x, r.y + 1, w, veil(last, no_text), ink(DIM, false, bg))
+}
+
+/// A chat without its messages.
+priv fn Chat.clone_head(c: Chat) -> Chat {
+    Chat {
+        id: c.id.clone(), title: c.title.clone(), order: c.order, unread: c.unread, photo: c.photo.clone(), last_from: c.last_from.clone()
+        last_text: c.last_text.clone(), last_mine: c.last_mine, last_when: c.last_when, about: c.about.clone(), members: c.members, draft: c.draft.clone()
+    }
+}
+
+/// What people are doing in a chat right now.
+pub fn App.doing_in(a: App, chat: str) -> str {
+    let who = [d.who.clone() for d in a.doing if d.chat == chat]
+    if who.is_empty() { return "" }
+    let voice = a.doing.any { d => d.chat == chat && d.action == "voice" }
+    let what = if voice { "recording…" } else { "typing…" }
+    if who.len() > 1 { return "${who.len()} people are $what" }
+    if chat.ends_with("@g.us") { "${who[0]} is $what" } else { what.clone() }
+}
+
+// ---- the chat ----
+
+/// The lines of a text being written, `w` cells wide, and the cursor's column and row in them.
+pub fn laid_out(d: Draft, w: u64) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    let (line, x) = ("", 0u64)
+    let (cx, cy) = (0u64, 0u64)
+    let at: u64 = 0
+    let width = std.num.max(w, 2)
+    loop {
+        if at == d.at { cx = x; cy = out.len() }
+        if at >= d.text.len() { break }
+        let next = std.text.next_grapheme(d.text, at)
+        if d.text.byte(at) == '\n' { out.push(std.mem.take(mut line)); x = 0; at = next; continue }
+        let cl = d.text[at..next].clone()
+        let cw = wide(cl)
+        if x + cw >= width {
+            out.push(std.mem.take(mut line))
+            if at == d.at { cx = 0; cy = out.len() }
+            x = 0
+        }
+        line.push(cl)
+        x += cw
+        at = next
+    }
+    out.push(line)
+    (out, cx, cy)
+}
+
+priv fn App.draw_talk(mut a: App, mut g: terminal.Grid, r: Rect) {
+    let .Some(i) = a.current() else { put(mut g, r.x, r.y + r.h / 2, r.w, "Pick a chat on the left.", ink(DIM)); return }
+    a.zones.push(Zone { rect: r, hit: .Chat })
+    let writing = a.focus == .Input
+    let field = if a.path is .Some(p) { p.clone() } else { a.draft.clone() }
+    let (lines, cx, cy) = laid_out(field, less(r.w, 3))
+    let tall = std.num.min(std.num.clamp(lines.len(), 1, 6), std.num.max(r.h / 3, 1))
+    // The input, with what it is for above it.
+    let y0 = r.y + r.h - tall
+    paint(mut g, Rect { x: r.x, y: y0, w: r.w, h: tall }, FIELD)
+    a.zones.push(Zone { rect: Rect { x: r.x, y: y0, w: r.w, h: tall }, hit: .Input })
+    put(mut g, r.x, y0, 2, "›", ink(if writing { ACCENT } else { DIM }, false, FIELD))
+    let from = less(cy + 1, tall)
+    for k in 0..tall { if from + k < lines.len() { put(mut g, r.x + 2, y0 + k, r.w - 2, lines[from + k], ink(PLAIN, false, FIELD)) } }
+    if field.text.is_empty() {
+        let hint = if a.path is .Some(_) { "path of the file to send; tab completes, or drop it here" } else if !a.attached.is_empty() { "a caption, or enter to send" } else if writing { "a message" } else { "enter to write" }
+        put_fit(mut g, r.x + 2, y0, r.w - 2, hint, ink(DIM, false, FIELD))
+    }
+    if writing { terminal.set_cursor(mut g, r.x + 2 + cx, y0 + cy - from, true) }
+    let notes: Vec<(str, str)> = []
+    if !a.reply_to.is_empty() { if a.chats[i].find(a.reply_to) is .Some(k) { let m: view Message = a.chats[i].messages[k]; notes.push(("↩ ", "${if m.mine { a.my_name } else { m.from }}: ${m.line()}")) } }
+    if !a.editing.is_empty() { notes.push(("✎ ", "changing your message")) }
+    if !a.attached.is_empty() { notes.push(("📎 ", file_name(a.attached))) }
+    let end = less(y0, notes.len())
+    for k in 0..notes.len() {
+        let w = wide(notes[k].0)
+        put(mut g, r.x, end + k, w, notes[k].0, ink(ACCENT))
+        put_fit(mut g, r.x + w, end + k, less(r.w, w), notes[k].1, ink(DIM))
+    }
+    if a.find is .Some(f) {
+        end = less(end, 1)
+        paint(mut g, Rect { x: r.x, y: end, w: r.w, h: 1 }, FIELD)
+        put(mut g, r.x, end, 2, "/", ink(ACCENT, false, FIELD))
+        put(mut g, r.x + 2, end, r.w - 2, f.text.text, ink(PLAIN, false, FIELD))
+        if f.typing && a.focus == .Chat { terminal.set_cursor(mut g, r.x + 2 + std.num.min(wide(f.text.text[..f.text.at]), less(r.w, 3)), end, true) }
+        else { put_right(mut g, r.x + r.w, end, "n older  N newer ", ink(DIM, false, FIELD)) }
+    }
+    // The title is in the info pane when there is one.
+    let top = r.y
+    if a.layout == 2 || a.areas(g.cols, g.rows).info.w == 0 {
+        let c = a.chats[i].clone_head()
+        put_fit(mut g, r.x, top, r.w, c.title, ink(PLAIN, true))
+        let state = a.state_of(c)
+        let w = wide(c.title) + 2
+        if w + 4 < r.w { put_fit(mut g, r.x + w, top, r.w - w, state, ink(DIM)) }
+        top += 1
+    }
+    a.draw_lines(mut g, Rect { x: r.x, y: top, w: r.w, h: less(less(end, 1), top) }, i)
+    if !a.suggested.is_empty() && writing {
+        let n = std.num.min(a.suggested.len(), 6)
+        let skip = less(a.suggest_at + 1, n)
+        for k in 0..n {
+            let on = skip + k == a.suggest_at
+            let y = less(end, n) + k
+            paint(mut g, Rect { x: r.x + 2, y, w: std.num.min(r.w - 2, 36), h: 1 }, if on { 0x782C34 } else { PICKED })
+            put_fit(mut g, r.x + 3, y, std.num.min(less(r.w, 4), 34), "@${a.suggested[skip + k].name}", ink(PLAIN, on, if on { 0x782C34 } else { PICKED }))
+        }
+    }
+}
+
+priv fn App.draw_lines(mut a: App, mut g: terminal.Grid, r: Rect, i: u64) {
+    if r.h == 0 || r.w < 12 { return }
+    let gutter: u64 = if r.w >= 40 { 5 } else { 1 }
+    let (x, w) = (r.x + gutter, r.w - gutter)
+    let lines = a.talk(i, w)
+    let total = lines.len()
+    let n = a.chats[i].messages.len()
+    // What is in view stays there when new messages come below it.
+    let tail = if n > 0 { a.chats[i].messages[n - 1].id.clone() } else { "" }
+    if a.scroll > 0 && tail != a.tail {
+        if a.chats[i].find(a.tail) is .Some(k) {
+            let last: u64 = 0
+            for l in 0..total { if lines[l].message == .Some(k) { last = l } }
+            a.scroll += total - 1 - last
+        }
+    }
+    a.tail = tail
+    a.most_scroll = less(total, r.h)
+    a.page = std.num.max(less(r.h, 3), 1)
+    a.scroll = std.num.min(a.scroll, a.most_scroll)
+    let picked = if a.picked.is_empty() { Option<u64>.None } else { a.chats[i].find(a.picked) }
+    if picked is .Some(p) {
+        let (first, last) = (std.u64.MAX, 0u64)
+        for l in 0..total { if lines[l].message == .Some(p) { first = std.num.min(first, l); last = l + 1 } }
+        if first < last {
+            if last > total - a.scroll { a.scroll = total - last }
+            if first < less(total - a.scroll, r.h) { a.scroll = less(total, first + r.h) }
+        }
+    }
+    let end = total - a.scroll
+    let start = less(end, r.h)
+    let y0 = r.y + r.h - (end - start)
+    for l in start..end {
+        let y = y0 + l - start
+        let line = lines[l].clone()
+        let .Some(k) = line.message else { put_spans(mut g, x, y, w, line.spans, PLAIN); if !line.right.is_empty() { a.draw_right(mut g, x + w, y, line.right, PLAIN) }; continue }
+        let id = a.chats[i].messages[k].id.clone()
+        let bg = if picked == .Some(k) { PICKED } else { PLAIN }
+        if bg != PLAIN {
+            paint(mut g, Rect { x, y, w, h: 1 }, bg)
+            put(mut g, x - 1, y, 1, "▌", ink(ACCENT))
+        }
+        a.zones.push(Zone { rect: Rect { x: r.x, y, w: r.w, h: 1 }, hit: .Message(id.clone()) })
+        put_spans(mut g, x, y, w, line.spans, bg)
+        if !line.right.is_empty() { a.draw_right(mut g, x + w, y, line.right, bg) }
+        if !line.quote.is_empty() { a.zones.push(Zone { rect: Rect { x, y, w, h: 1 }, hit: .Quote(line.quote.clone()) }) }
+        for c in line.chips { a.zones.push(Zone { rect: Rect { x: x + c.x, y, w: c.w, h: 1 }, hit: .Reaction(id.clone(), c.emoji.clone()) }) }
+        if line.strip is .Some(s) {
+            if l > start && s.row > 0 { continue }
+            a.draw_media(mut g, i, k, x, y, s, std.num.min(s.rows, s.row + end - l))
+        }
+    }
+    if gutter < 5 { return }
+    for l in less(start, 1)..end {
+        if !lines[l].face { continue }
+        let k = lines[l].message ?? continue
+        let (from, to) = (if l < start { 1u64 } else { 0u64 }, std.num.min(2, end - l))
+        let m = a.chats[i].messages[k].clone()
+        let name = if m.mine { a.my_name.clone() } else { m.from.clone() }
+        if from < to { a.draw_face(mut g, m.avatar, name, .Face, r.x, y0 + l + from - start, 4, 2, from, to) }
+    }
+}
+
+priv fn App.draw_right(a: App, mut g: terminal.Grid, end: u64, y: u64, spans: Vec<Span>, bg: u32) {
+    let _ = a
+    let w: u64 = 0
+    for s in spans { w += wide(s.s) }
+    put_spans(mut g, less(end, w), y, w, spans, bg)
+}
+
+/// Rows `s.row..to` of a message's picture.
+priv fn App.draw_media(mut a: App, mut g: terminal.Grid, i: u64, k: u64, x: u64, y: u64, s: Strip, to: u64) {
+    let .Some(md) = a.chats[i].messages[k].media.clone() else { return }
+    if md.path.is_empty() { a.want(md.file) } else if a.album.find(md.path) is .Some(p) { a.album.draw(mut g, p, .Talk, x, y, s.cols, s.rows, s.row, to); return }
+    paint(mut g, Rect { x, y, w: s.cols, h: to - s.row }, FIELD)
+    let why = if a.album.broken.contains(md.path) { "can't be shown" } else { "loading…" }
+    put_fit(mut g, x + 1, y + (to - s.row) / 2, less(s.cols, 2), why, ink(DIM, false, FIELD))
+}
+
+priv fn App.state_of(a: App, c: Chat) -> str {
+    let doing = a.doing_in(c.id)
+    if !doing.is_empty() { return doing }
+    if c.members > 0 { return "${c.members} members" }
+    let k = a.seen.find_index({ s => s.user == c.id }) ?? return ""
+    let s: view Seen = a.seen[k]
+    match s.state { "online" => "online", "offline" => "last seen ${if s.was.day == a.today { s.was.clock() } else { "${s.was.short(a.today)} ${s.was.clock()}" }}", _ => "" }
+}
+
+priv fn App.draw_info(mut a: App, mut g: terminal.Grid, r: Rect) {
+    let i = a.current() ?? return
+    let c = a.chats[i].clone_head()
+    let (w, h) = a.album.cells(4000, 4000, 22, less(r.h, 6))
+    a.draw_face(mut g, c.photo, c.title, .Big, r.x, r.y, w, h, 0, h)
+    let y = r.y + h + 1
+    for l in wrapped(c.title, r.w) { put(mut g, r.x, y, r.w, l, ink(PLAIN, true)); y += 1 }
+    let state = a.state_of(c)
+    if !state.is_empty() { put_fit(mut g, r.x, y, r.w, state, ink(if state == "online" { GREEN } else { DIM })); y += 1 }
+    if c.unread > 0 { put(mut g, r.x, y, r.w, "${c.unread} unread", ink(DIM)); y += 1 }
+    y += 1
+    for l in wrapped(c.about, r.w) { if y >= r.y + r.h { break }; put(mut g, r.x, y, r.w, l, ink(DIM)); y += 1 }
+}
+
+// ---- over the rest ----
+
+priv fn App.draw_big(mut a: App, mut g: terminal.Grid, id: str) {
+    let i = a.current() ?? return
+    let k = a.chats[i].find(id) ?? return
+    let m = a.chats[i].messages[k].clone()
+    let .Some(md) = m.media else { return }
+    let rows = g.rows - 2
+    if md.path.is_empty() { a.want(md.file); put_middle(mut g, g.rows / 2, "loading…", ink(DIM)) }
+    else if a.album.find(md.path) is .Some(p) {
+        let (pw, ph) = (a.album.pictures[p].kept.w.to_u64(), a.album.pictures[p].kept.h.to_u64())
+        // As large as the window lets it be.
+        let grow = std.num.max(std.num.min(g.cols * a.album.cell_w / pw, rows * a.album.cell_h / ph), 1)
+        let (w, h) = a.album.cells(pw * grow, ph * grow, g.cols, rows)
+        a.album.draw(mut g, p, .Big, (g.cols - w) / 2, (rows - h) / 2, w, h, 0, h)
+    } else { put_middle(mut g, g.rows / 2, if a.album.broken.contains(md.path) { "this picture can't be shown; O opens it in another program" } else { "loading…" }, ink(DIM)) }
+    put_fit(mut g, 1, g.rows - 1, g.cols / 2, "${if m.mine { a.my_name } else { m.from }}  ${m.text.replace("\n", " ")}", ink(PLAIN))
+    put_right(mut g, g.cols - 1, g.rows - 1, "←→ others  O open  esc back", ink(DIM))
+}
+
+/// Clears a box in the middle and returns the room inside it.
+priv fn panel(mut g: terminal.Grid, w: u64, h: u64) -> Rect {
+    let (cols, rows) = (std.num.min(w + 4, g.cols), std.num.min(h + 2, g.rows))
+    let r = Rect { x: (g.cols - cols) / 2, y: (g.rows - rows) / 2, w: cols, h: rows }
+    paint(mut g, r, FIELD)
+    terminal.draw_box(mut g, terminal.rect(r.x, r.y, r.w, r.h), .Rounded, ink(DIM, false, FIELD))
+    Rect { x: r.x + 2, y: r.y + 1, w: less(cols, 4), h: less(rows, 2) }
+}
+
+priv const KEYS: [(str, str); 45] = [
+    ("", "List"), ("enter, l", "open the chat"), ("i", "open and write"), ("↑↓, j k", "move"), ("g / G", "first / last chat"), ("esc, h", "out of the archived chats"), ("/", "search chats, people, messages and files")
+    ("", "  a whole phone number, then enter: who has it"), ("n", "notifications: words, name only, off"), ("b", "blur the list: messages, names and photos too, off"), ("Q", "log out of WhatsApp"), ("q", "quit")
+    ("", ""), ("", "Open chat"), ("i, enter", "write; alt-enter starts a new line"), ("@", "mention someone in a group"), ("↑↓, j k", "pick a message"), ("r", "answer it"), ("e, +", "react, 👍")
+    ("E, D", "change, delete a message"), ("y, L", "copy it, open its link"), ("t", "go to the message it answers"), ("enter, o", "show its picture, play its sound or video"), ("O", "open it in another program")
+    ("f, ctrl-v", "send a file, the clipboard's picture"), ("/, n N", "search this chat, older / newer match"), ("u", "the first new message"), ("pgup/pgdn", "scroll; older messages load"), ("end", "the newest messages")
+    ("R", "load the messages again"), ("w", "with the list and info, or alone"), ("esc, h, q", "back to the list")
+    ("", ""), ("", "Writing"), ("enter", "send"), ("alt-enter, ctrl-j", "a new line"), ("ctrl-w, ctrl-u", "delete a word, everything"), ("esc", "stop; the text stays")
+    ("", ""), ("", "Mouse"), ("click", "pick; again opens"), ("a quote", "goes to the message"), ("a reaction", "adds or takes back yours"), ("wheel", "scroll"), ("right click", "back to the list")
+]
+
+priv fn App.draw_over(mut a: App, mut g: terminal.Grid) {
+    match a.over.clone() {
+        .None | .Picture(_) => ()
+        .Help => {
+            let r = panel(mut g, 66, KEYS.len())
+            a.help_top = std.num.min(a.help_top, less(KEYS.len(), r.h))
+            for k in 0..std.num.min(r.h, KEYS.len()) {
+                let (key, what) = KEYS[a.help_top + k]
+                let title = key.is_empty() && !what.starts_with(" ")
+                put(mut g, r.x, r.y + k, 18, key, ink(ACCENT, false, FIELD))
+                put(mut g, if title { r.x } else { r.x + 19 }, r.y + k, less(r.w, if title { 0 } else { 19 }), what, ink(PLAIN, title, FIELD))
+            }
+        }
+        .React(n) => {
+            let r = panel(mut g, 36, 2)
+            for k in 0..REACTIONS.len() {
+                let bg = if k == n { 0x782C34 } else { FIELD }
+                let x = r.x + k * 6
+                paint(mut g, Rect { x, y: r.y, w: 6, h: 1 }, bg)
+                put(mut g, x + 2, r.y, 3, REACTIONS[k], ink(PLAIN, false, bg))
+                put(mut g, x + 2, r.y + 1, 2, "${k + 1}", ink(DIM, false, FIELD))
+                a.zones.push(Zone { rect: Rect { x, y: r.y, w: 6, h: 2 }, hit: .React(k) })
+            }
+        }
+        .Delete(id) => {
+            let r = panel(mut g, 46, 3)
+            let said = ""
+            if a.current() is .Some(i) { if a.chats[i].find(id) is .Some(k) { said = a.chats[i].messages[k].line() } }
+            put(mut g, r.x, r.y, r.w, "Delete this message for everyone?", ink(PLAIN, true, FIELD))
+            put_fit(mut g, r.x, r.y + 1, r.w, said, ink(DIM, false, FIELD))
+            put(mut g, r.x, r.y + 2, r.w, "y yes  any other key no", ink(DIM, false, FIELD))
+        }
+        .Logout => {
+            let r = panel(mut g, 50, 2)
+            put(mut g, r.x, r.y, r.w, "Unlink this computer from WhatsApp?", ink(PLAIN, true, FIELD))
+            put(mut g, r.x, r.y + 1, r.w, "y yes  any other key no", ink(DIM, false, FIELD))
+        }
+        .Links(urls) => {
+            let n = std.num.min(urls.len(), 9)
+            let r = panel(mut g, less(g.cols, 12), n)
+            for k in 0..n { put_fit(mut g, r.x, r.y + k, r.w, "${k + 1}  ${urls[k]}", ink(PLAIN, false, FIELD)) }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+/// What the phone says of its chats that the helper does not pass on: which are pinned and which
+/// are archived. whatsmeow, inside the helper, keeps both in its own database.
+///
+/// Only bytes read from the file are looked at, never the file as a database: opening that could
+/// take locks the helper needs, and it holds the login.
+namespace wansui
+
+pub struct Marks { pub pinned: Set<str> = [], pub archived: Set<str> = [] }
+
+pub struct Phone { priv path: str, priv seen: i64 = -1, priv next: u64 = 0 }
+
+priv const LOOK_EVERY: u64 = 10_000
+priv const LOOK_AGAIN: u64 = 1500
+/// A larger file is left alone; it is read whole.
+priv const LARGEST: u64 = 200_000_000
+
+pub fn Phone.new(dir: str) -> Phone { Phone { path: std.path.join(dir, "wa.db") } }
+pub fn Phone.due(p: Phone, now: u64) -> u64 { less(p.next, now) }
+
+/// The marks, when it is time to look and they may have changed.
+pub fn Phone.look(mut p: Phone, now: u64) -> Option<Marks> needs { std.sys.Fs } {
+    if now < p.next { return .None }
+    p.next = now + LOOK_EVERY
+    let before = std.sys.Fs.stat(p.path) ?? return .None
+    if before.modified.ns == p.seen || before.len > LARGEST { return .None }
+    // A journal beside it means that the helper is writing right now.
+    p.next = now + LOOK_AGAIN
+    let journal = "${p.path}-journal"
+    if std.sys.Fs.exists(journal) ?? true { return .None }
+    let bytes = std.sys.Fs.read(p.path) ?? return .None
+    let after = std.sys.Fs.stat(p.path) ?? return .None
+    if after != before || (std.sys.Fs.exists(journal) ?? true) { return .None }
+    p.next = now + LOOK_EVERY
+    p.seen = before.modified.ns
+    read_marks(bytes)
+}
+
+/// Reads the marks out of a copy of the database. `.None` when it is not as expected.
+pub fn read_marks(bytes: [u8]) -> Option<Marks> {
+    let out = Marks {}
+    let lids: Map<str, str> = Map.new()
+    let settings = read_table(bytes, "whatsmeow_chat_settings") ?? return .None
+    // our_jid, chat_jid, muted_until, pinned, archived
+    for r in settings {
+        if r.len() < 5 { return .None }
+        let (pinned, archived) = (r[3] == "1", r[4] == "1")
+        if !pinned && !archived { continue }
+        let ids: Vec<str> = [r[1].clone()]
+        // People may be kept under a hidden id; the helper names their chats by phone number.
+        if r[1].ends_with("@lid") {
+            if lids.len() == 0 { for m in read_table(bytes, "whatsmeow_lid_map") ?? [] { if m.len() > 1 { lids.insert(m[0].clone(), m[1].clone()) } } }
+            if lids.lookup(r[1][..r[1].len() - 4].clone()) is .Some(pn) { ids.push("$pn@s.whatsapp.net") }
+        }
+        for id in ids {
+            if pinned { out.pinned.insert(id.clone()) }
+            if archived { out.archived.insert(id.clone()) }
+        }
+    }
+    .Some(out)
+}

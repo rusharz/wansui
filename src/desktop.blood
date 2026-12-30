@@ -1,0 +1,115 @@
+/// The desktop around the terminal: clipboard, notifications, players, settings.
+namespace wansui
+
+priv fn run(argv: Vec<str>, wait_ns: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd.stderr = .Null
+    cmd.timeout_ns = wait_ns
+    let out = std.sys.Process.run(cmd) ?? return .None
+    if out.status == (std.sys.Exit.Code { code: 0 }) { .Some(out) } else { .None }
+}
+
+/// Starts a program on its own; it outlives this one.
+priv fn launch(argv: Vec<str>) needs { std.sys.Process } {
+    let all: Vec<str> = ["sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"]
+    for a in argv { all.push(a.clone()) }
+    let _ = run(all, 3_000_000_000)
+}
+
+pub fn notify(title: str, words: str) needs { std.sys.Process } {
+    // The words may be shown as markup.
+    let safe = words.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    launch(["notify-send", "-a", "wansui", "-i", "chat", "--", title.clone(), safe])
+}
+
+/// Opens a file or web address. Nothing else that a message may hold gets to the desktop.
+pub fn open_outside(what: str) -> bool needs { std.sys.Process } {
+    if !what.starts_with("https://") && !what.starts_with("http://") && !what.starts_with("/") { return false }
+    launch(["xdg-open", what.clone()])
+    true
+}
+
+pub fn play_video(path: str, again: bool) needs { std.sys.Process } {
+    let argv: Vec<str> = ["mpv", "--really-quiet", "--force-window=yes"]
+    if again { argv.push("--loop-file=inf") }
+    argv.push("--")
+    argv.push(path.clone())
+    launch(argv)
+}
+
+priv fn wayland() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_) }
+
+/// Puts text in the clipboard. The terminal is asked to as well, which also works over ssh.
+pub fn copy_text(s: str) needs { std.sys.Process, std.sys.Env } {
+    if s.len() < 100_000 && wayland() { launch(["wl-copy", "--", s.clone()]) }
+}
+
+pub enum Clip { Nothing, Text(str), File(str) }
+
+/// What is in the clipboard; a picture is saved in `dir` first.
+pub fn read_clipboard(dir: str, name: str) -> Clip needs { std.sys.Process, std.sys.Env } {
+    let way = wayland()
+    let kinds = run(if way { ["wl-paste", "-l"] } else { ["xclip", "-o", "-selection", "clipboard", "-t", "TARGETS"] }, 1_000_000_000) ?? return .Nothing
+    for (kind, end) in [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp")] {
+        if !kinds.stdout.contains(kind) { continue }
+        let path = std.path.join(dir, "$name.$end")
+        // Straight into a file: a picture is not text.
+        let line = if way { "exec wl-paste -n -t \"$1\" >\"$2\"" } else { "exec xclip -o -selection clipboard -t \"$1\" >\"$2\"" }
+        if run(["sh", "-c", line, "sh", kind.clone(), path.clone()], 5_000_000_000) is .Some(_) { return .File(path) }
+        return .Nothing
+    }
+    let out = run(if way { ["wl-paste", "-n", "-t", "text"] } else { ["xclip", "-o", "-selection", "clipboard"] }, 1_000_000_000) ?? return .Nothing
+    if out.stdout.is_empty() { .Nothing } else { .Text(out.stdout) }
+}
+
+/// The voice message or song that plays.
+pub linear struct Player { priv playing: Vec<std.sys.IoChild> }
+
+pub fn Player.new() -> Player { Player { playing: Vec.new_linear<std.sys.IoChild>() } }
+pub fn Player.is_on(p: Player) -> bool { p.playing.len_linear() > 0 }
+
+pub fn Player.play(mut p: Player, path: str) -> bool needs { std.sys.Process } {
+    p.stop()
+    let cmd = std.sys.command("mpv")
+    for a in ["--no-video", "--really-quiet", "--no-terminal", "--", path.clone()] { std.sys.arg(mut cmd, a) }
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) {
+        .Ok(c) => { p.playing.push_linear(move c); true }
+        .Err(_) => false
+    }
+}
+
+pub fn Player.stop(mut p: Player) needs { std.sys.Process } { if (try p.playing.pop_linear()) is .Ok(c) { c.abort() } }
+
+/// Whether it came to its end since the last call.
+pub fn Player.ended(mut p: Player) -> bool needs { std.sys.Process } {
+    if !p.is_on() { return false }
+    let done = (p.playing[0].try_wait() ?? .None) is .Some(_)
+    if done { p.stop() }
+    done
+}
+
+pub fn Player.close(move p: Player) needs { std.sys.Process } {
+    let Player { playing } = p
+    playing.drain_with({ move c => c.abort() })
+}
+
+/// Reads `notify = text|name|off`, `blur = off|messages|all` and `layout = 0|1|2`.
+pub fn App.read_settings(mut a: App, s: str) {
+    for l in s.lines() {
+        let at = l.find("=") ?? continue
+        let v = l[at + 1..].trim()
+        match l[..at].trim() {
+            "notify" => a.notify = match v { "off" => .Off, "name" => .Name, _ => .Text }
+            "blur" => a.blur = match v { "messages" => .Messages, "all" => .All, _ => .Off }
+            "layout" => a.layout = std.num.min(std.num.parse_u64(v) ?? 0, 2)
+            _ => ()
+        }
+    }
+}
+
+pub fn App.settings(a: App) -> str {
+    let notify = match a.notify { .Off => "off", .Name => "name", .Text => "text" }
+    let blur = match a.blur { .Off => "off", .Messages => "messages", .All => "all" }
+    "# notify: text (who and what), name (who), off\nnotify = $notify\n# blur, in the list: off, messages, all (names and photos too)\nblur = $blur\n# layout: 0 list, chat and info; 1 chat and info; 2 the chat alone\nlayout = ${a.layout}\n"
+}

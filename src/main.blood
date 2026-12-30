@@ -1,0 +1,170 @@
+/// The program: the terminal it runs in and the loop that feeds the app.
+namespace wansui
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+priv fn today() -> i64 needs { std.sys.Clock } { local_when(std.time.wall_ns() / 1_000_000_000).day }
+
+priv fn to_input(e: terminal.Event, u: terminal.Screen) -> Option<Input> {
+    match e {
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { .Some(.Key { code, mods }) }
+        .Mouse { kind, button, col, row, .. } => .Some(.Mouse { kind, button, x: col.to_u64(), y: row.to_u64() })
+        .Paste { span } => .Some(.Paste(std.text.from_utf8_lossy(u.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])))
+        _ => .None
+    }
+}
+
+/// Where the helper is: named by the user, beside this program, or in the PATH.
+priv fn find_helper() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("WANSUI_HELPER") is .Some(p) { return .Some(p) }
+    let me = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    let beside = std.path.join(std.path.parent(me) ?? "", "uc-whatsapp")
+    if std.sys.Fs.exists(beside) ?? false { return .Some(beside) }
+    std.sys.which("uc-whatsapp", .BinaryOnly)
+}
+
+/// Does what the app asked of the world around it.
+priv fn work(mut a: App, mut p: Player, mut h: terminal.Host, saved: str, settings: str) needs {
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, std.sys.Process
+} {
+    for j in std.mem.take(mut a.jobs) {
+        match j {
+            .Copy(s) => { let _ = h.write(std.bytes.of_str(terminal.clip_seq(s))); copy_text(s) }
+            .Open(s) => if !open_outside(s) { a.say("this can't be opened") }
+            .Sound(path) => if !p.play(path) { a.playing = ""; a.say("mpv is needed to play sound") }
+            .StopSound => p.stop()
+            .Video(path, again) => play_video(path, again)
+            .Notify(title, words) => notify(title, words)
+            .Paste => match read_clipboard(saved, "pasted-${std.perf.now_ns()}") {
+                .Nothing => a.say("the clipboard is empty")
+                .Text(s) => a.paste(s)
+                .File(path) => { a.attached = path; a.editing = ""; a.focus = .Input }
+            }
+            .SaveSettings => {
+                let text = a.settings()
+                let _ = try std.sys.Fs.make_dir_all(std.path.parent(settings) ?? "/")
+                if (try std.sys.write_text(settings, text)) is .Err(_) { a.say("the settings could not be saved") }
+            }
+        }
+    }
+}
+
+/// Runs until the user quits. It sleeps in the kernel while nothing happens.
+priv fn chat(helper: str, root: str) needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
+} {
+    let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
+    let l = Link.new(helper, std.path.join(root, "whatsapp"), std.path.join(root, "helper.log"), ep)
+    let h = terminal.Host.open()
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, std.num.max(size.ws_col, 1), std.num.max(size.ws_row, 1))
+    let settings = std.path.join(std.sys.config_dir() ?? "/", "wansui/config")
+    let a = App { now: now_ms(), today: today() }
+    a.read_settings(std.sys.Fs.read_text(settings) ?? "")
+    a.album.measure(size)
+    let p = Player.new()
+    let gallery = Gallery {}
+    let ch = terminal.WakeChannel.open()
+    let saved = std.path.join(root, "pasted")
+    let phone = Phone.new(std.path.join(root, "whatsapp"))
+    let term = std.sys.Env.var("TERM") ?? ""
+    let rev: u64 = 1
+    let dirty = true
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while !a.quit {
+        if a.tick(now_ms()) { dirty = true }
+        if l.start(a.now) {
+            if l.is_up() { l.write(["{\"cmd\":\"start\"}"]) }
+            dirty = true
+        }
+        if a.online { if phone.look(a.now) is .Some(m) { a.mark(m); dirty = true } }
+        if p.ended() { a.playing = ""; dirty = true }
+        if a.jobs.len() > 0 { work(mut a, mut p, mut h, saved, settings); dirty = true }
+        let graphics = shows_pictures(u.caps, term)
+        if graphics != a.album.graphics { a.album.graphics = graphics; dirty = true }
+        if dirty {
+            a.today = today()
+            a.draw(mut u.grid)
+            let pixels = gallery.sync(a.album)
+            if pixels.len() > 0 && !h.write(pixels) { break }
+            rev += 1
+            dirty = false
+        }
+        // Drawing may ask for pictures.
+        if a.out.len() > 0 || l.is_full() { let lines = std.mem.take(mut a.out); l.write(lines) }
+        let bytes = u.present(rev)
+        if !h.show(mut u, bytes) { break }
+        // One picture at a time, so that keys are never far behind.
+        if a.album.load() { dirty = true }
+        let due = u.wait_deadline(0)
+        let ns = if due == 0 { std.u64.MAX } else { less(due, std.perf.now_ns()) }
+        if a.due() is .Some(ms) { ns = std.num.min(ns, ms * 1_000_000) }
+        if l.again is .Some(t) { ns = std.num.min(ns, less(t, now_ms()) * 1_000_000) }
+        if a.online { ns = std.num.min(ns, phone.due(now_ms()) * 1_000_000) }
+        if l.is_full() { ns = std.num.min(ns, 5_000_000) }
+        if p.is_on() { ns = std.num.min(ns, 300_000_000) }
+        if dirty { ns = 0 }
+        let got = ch.wait_host(mut h, ep, if ns == std.u64.MAX { -1 } else { ns.to_i64() })
+        if got < 0 { break }
+        a.now = now_ms()
+        if (got & terminal.WAIT_RESIZE) != 0 {
+            let s = h.size()
+            if s.ws_col > 0 && s.ws_row > 0 { u.fit(s.ws_col, s.ws_row); a.album.measure(s); dirty = true }
+        }
+        if (got & terminal.WAIT_INPUT) != 0 || due != 0 {
+            let n = h.read(std.perf.now_ns(), mut buf)
+            if n < 0 { break }
+            u.keys_from_host(h)
+            loop {
+                let e = u.read_event(buf.view_of()[..n.to_u64()])
+                if e is .None { break }
+                if e is .Focus { gained } { a.window = gained; dirty = true }
+                if to_input(e, u) is .Some(i) { a.handle(i); dirty = true }
+            }
+        }
+        if l.is_up() {
+            if l.read(a.now, mut buf) is .Some(lines) { for s in lines { a.hear(read_event(s)); dirty = true } }
+            else { a.helper_gone(); a.say("the WhatsApp helper ended; starting it again (see $root/helper.log)"); dirty = true }
+        }
+    }
+    let _ = h.write(gallery.clear())
+    p.close()
+    ch.close()
+    let _ = h.close()
+    // After the terminal is given back, as this may take a moment.
+    l.close()
+}
+
+priv const USAGE: str = "wansui: WhatsApp in the terminal
+
+  wansui            start
+  wansui --help     this text
+  wansui --version  the version
+
+It needs the uc-whatsapp helper: beside this program, in the PATH, or named by WANSUI_HELPER.
+"
+
+fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if std.sys.Env.arg(0) is .Some(arg) {
+        let known = arg == "--help" || arg == "-h" || arg == "--version"
+        let _ = try std.sys.Stdio.write_out(if arg == "--version" { "wansui 0.1.0\n" } else { USAGE })
+        return if known { 0 } else { 2 }
+    }
+    let .Some(helper) = find_helper() else { std.sys.Stdio.eprintln("wansui: the uc-whatsapp helper was not found (see the README, or set WANSUI_HELPER)"); return 1 }
+    let home = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".local/share")
+    let root = std.path.join(home, "wansui")
+    let _ = try std.sys.Fs.make_dir_all(home)
+    // Only for the user: the session in it is the login.
+    let _ = try std.sys.Fs.create_dir_mode(root, 0o700)
+    for d in ["whatsapp", "pasted"] { let _ = try std.sys.Fs.create_dir_mode(std.path.join(root, d), 0o700) }
+    let .Ok(lock) = try std.sys.Fs.open(std.path.join(root, "lock"), .ReadWriteCreate) else { std.sys.Stdio.eprintln("wansui: can't write in $root"); return 1 }
+    // Two at once would break the session's keys.
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        std.sys.Stdio.eprintln("wansui: it already runs in another terminal")
+        let _ = try std.sys.Fs.close(move lock)
+        return 1
+    }
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys } { chat(helper, root) }
+    let _ = try std.sys.Fs.close(move lock)
+    0
+}

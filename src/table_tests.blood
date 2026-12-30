@@ -1,0 +1,37 @@
+namespace wansui
+
+/// Written by SQLite 3 itself: 25 pages of 512 bytes, so its tables have inner pages, and one row
+/// goes on in other pages. Compressed, in base 64.
+priv const MADE: str = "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"
+
+priv fn made() -> Vec<u8> fails { std.Malformed, std.compress.deflate.Error } {
+    std.compress.deflate.inflate(std.enc.base64_decode_vec(std.bytes.of_str(MADE), .Standard)?, std.compress.deflate.Options.default())?
+}
+
+test "a database made by SQLite is read whole" {
+    let b = made()?
+    assert (read_table(b, "whatsmeow_lid_map") ?? []).len() == 120
+    assert (read_table(b, "whatsmeow_chat_settings") ?? []).len() == 41
+    assert read_table(b, "other") is .None
+    let m = read_marks(b) ?? Marks {}
+    assert m.pinned.len() == 3
+    assert m.pinned.contains("7@g.us")
+    assert m.pinned.contains("62877@s.whatsapp.net")
+    assert m.archived.len() == 1
+    assert m.archived.contains("33@g.us")
+}
+
+test "a broken database is refused or misread, never a crash" {
+    let b = made()?
+    let good = 0u64
+    // Cut short at many places, then with bytes changed all over.
+    for n in 0..150u64 { if read_marks(b.view_of()[..n * 85]) is .Some(_) { good += 1 } }
+    for i in 0..1500u64 {
+        let c = b.clone()
+        let at = i * 7919 % c.len()
+        c[at] = c[at] ^ (1 + i % 255).to_u8()
+        c[(at * 31 + i) % c.len()] = 255
+        if read_marks(c) is .Some(_) { good += 1 }
+    }
+    assert good < 1650
+}

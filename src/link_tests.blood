@@ -1,0 +1,26 @@
+namespace wansui
+
+test "the helper is started, answers, and is started again after it ends" {
+    provide { std.os.Libc, std.os.EpollSys, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("wansui-link")?
+        let script = std.path.join(dir.path(), "helper")
+        let _ = try std.sys.write_text(script, "read line\necho got $$line\necho two\n")
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
+        let l = Link.new("sh", script, std.path.join(dir.path(), "log"), ep)
+        assert l.start(0)
+        assert l.is_up()
+        l.write(["hello"])
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        let got: Vec<str> = []
+        let ended = false
+        for _ in 0..200 {
+            if l.read(5, mut buf) is .Some(lines) { for x in lines { got.push(std.text.from_utf8_lossy(x)) } } else { ended = true; break }
+            provide { std.sys.Clock.Live } { std.time.sleep(std.time.millis(10)) }
+        }
+        l.close()
+        dir.close()?
+
+        assert ended
+        assert got.len() == 2
+    }
+}

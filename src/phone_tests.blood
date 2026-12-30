@@ -1,0 +1,15 @@
+namespace wansui
+
+test "a file that is no database gives no marks, and one being written is left alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/wa.db", std.bytes.of_str("nothing"))?
+        std.sys.Fs.write("/d/wa.db-journal", std.bytes.of_str("busy"))?
+        let p = Phone.new("/d")
+        assert p.look(0) is .None
+        assert p.due(0) == LOOK_AGAIN
+        std.sys.Fs.remove("/d/wa.db-journal")?
+        assert p.look(5000) is .None
+        assert read_marks(std.bytes.of_str("nothing")) is .None
+    }
+}

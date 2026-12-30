@@ -1,0 +1,141 @@
+/// Chats and messages as the app keeps them.
+namespace wansui
+
+pub struct Media {
+    /// photo, sticker, gif, video, round, voice or audio.
+    pub kind: str = ""
+    /// The picture to draw, "" when there is none.
+    pub file: str = ""
+    pub path: str = ""
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// The whole video or sound.
+    pub play: str = ""
+    pub play_path: str = ""
+    pub seconds: u64 = 0
+}
+
+pub fn Media.is_sound(m: Media) -> bool { m.kind == "voice" || m.kind == "audio" }
+pub fn Media.moves(m: Media) -> bool { m.is_sound() || m.kind == "video" || m.kind == "round" || m.kind == "gif" }
+
+pub struct Reaction { pub emoji: str, pub count: u64 = 1, pub mine: bool = false }
+
+pub struct Poll { pub question: str = "", pub options: Vec<str> = [], pub multiple: bool = false }
+
+pub struct Message {
+    pub id: str = ""
+    pub chat: str = ""
+    pub from: str = ""
+    pub sender: str = ""
+    pub mine: bool = false
+    pub text: str = ""
+    /// Unix seconds, and the same as a local day number and time of day.
+    pub time: i64 = 0
+    pub when: When = When {}
+    pub edited: bool = false
+    pub reactions: Vec<Reaction> = []
+    pub media: Option<Media> = .None
+    pub poll: Option<Poll> = .None
+    /// sending, sent, delivered, read or failed; only for ours.
+    pub status: str = ""
+    pub forwarded: Option<str> = .None
+    pub reply_to: str = ""
+    pub quote: str = ""
+    pub avatar: str = ""
+}
+
+/// A moment on the wall clock here.
+@derive(Copy, Eq)
+pub struct When { pub day: i64 = 0, pub hour: u64 = 0, pub minute: u64 = 0, pub month: u64 = 0, pub date: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum History { New, Loading, Loaded, Complete }
+
+pub struct Chat {
+    pub id: str = ""
+    pub title: str = ""
+    /// The newest first; 0 keeps the chat out of the list.
+    pub order: i64 = 0
+    pub unread: u64 = 0
+    pub photo: str = ""
+    pub channel: bool = false
+    pub last_from: str = ""
+    pub last_text: str = ""
+    pub last_mine: bool = false
+    pub last_when: When = When {}
+    /// In seconds, as the network gave it.
+    pub last_time: i64 = 0
+    pub messages: Vec<Message> = []
+    pub history: History = .New
+    /// The first message when older ones were asked for: they go before it.
+    pub anchor: str = ""
+    /// Set while only the messages around a found one are here.
+    pub part: bool = false
+    /// The first message that was new when the chat was opened.
+    pub new_from: str = ""
+    pub about: str = ""
+    pub members: u64 = 0
+    pub draft: str = ""
+}
+
+pub fn Chat.is_group(c: Chat) -> bool { c.id.ends_with("@g.us") }
+pub fn Chat.find(c: Chat, id: str) -> Option<u64> { c.messages.find_index { m => m.id == id } }
+
+/// Puts a message in its place: over the one with its id, else by time.
+pub fn Chat.put(mut c: Chat, move m: Message) {
+    if c.find(m.id) is .Some(i) {
+        // A file already here stays known when the message comes again without it.
+        if m.media is .Some(new) {
+            if c.messages[i].media is .Some(old) {
+                let (path, play) = (old.path.clone(), old.play_path.clone())
+                let kept = new.clone()
+                if kept.path.is_empty() { kept.path = path }
+                if kept.play_path.is_empty() { kept.play_path = play }
+                m.media = .Some(kept)
+            }
+        }
+        c.messages[i] = m
+        return
+    }
+    let at = c.messages.len()
+    // Older ones asked for stay before the message that was first, also within one second.
+    if c.history == .Loading && !c.anchor.is_empty() {
+        if c.find(c.anchor) is .Some(first) { if m.time <= c.messages[first].time { at = first } }
+    }
+    while at > 0 && c.messages[at - 1].time > m.time { at -= 1 }
+    let _ = try c.messages.insert(at, move m)
+}
+
+priv fn rank(s: str) -> u64 { match s { "sent" => 1, "delivered" => 2, "read" => 3, _ => 0 } }
+
+/// Moves our message on (sent, delivered, read), never back.
+pub fn Chat.mark(mut c: Chat, id: str, status: str) {
+    let i = c.find(id) ?? return
+    if rank(status) > rank(c.messages[i].status) { c.messages[i].status = status.clone() }
+}
+
+/// What a message says in one line, for the list, quotes and notifications.
+pub fn Message.line(m: Message) -> str {
+    if m.poll is .Some(p) { return "📊 ${p.question}" }
+    let words = m.text.replace("\n", " ").trim().clone()
+    if !words.is_empty() { return words }
+    let .Some(md) = m.media else { return "" }
+    (match md.kind { "photo" => "📷 photo", "video" => "🎥 video", "gif" => "GIF", "round" => "🎥 video message", "sticker" => "sticker", "voice" => "🎤 voice message", _ => "🎵 audio" })
+}
+
+/// `a - b`, or 0 where that would be negative.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn When.clock(w: When) -> str { "${two(w.hour)}:${two(w.minute)}" }
+
+/// The time for today, else the date.
+pub fn When.short(w: When, today: i64) -> str { if w.day == today { w.clock() } else if w.day + 1 == today { "yesterday" } else { "${two(w.date)}.${two(w.month)}" } }
+
+pub fn local_when(seconds: i64) -> When needs { std.sys.Clock } {
+    if seconds <= 0 { return When {} }
+    let stamp = std.time.Timestamp { ns: seconds * 1_000_000_000 }
+    let t = std.time.local(stamp) ?? std.time.utc(stamp)
+    When { day: std.time.days_from_civil(t.date), hour: t.time.hour.to_u64(), minute: t.time.minute.to_u64(), month: t.date.month.to_u64(), date: t.date.day.to_u64() }
+}

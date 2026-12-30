@@ -1,0 +1,208 @@
+/// The helper's protocol: one JSON object a line, commands out and events in.
+/// It is underchat's protocol (docs/PROTOCOL.md there), the WhatsApp part of it.
+namespace wansui
+
+pub struct Person { pub id: str, pub name: str }
+
+/// Something the list's search found: a person or group, or a message.
+pub struct Found { pub kind: str, pub chat: str, pub title: str, pub sub: str, pub message: str = "", pub when: When = When {} }
+
+pub enum Event {
+    NeedLogin
+    Qr(str)
+    PairingCode(str)
+    Ready { name: str, id: str }
+    LoggedOut
+    Error { text: str, answers: str }
+    Chat(Chat)
+    /// `context`: only to show what an answer quotes. `notify`: text, name or "".
+    Message { m: Message, answers: str, context: bool, notify: str }
+    HistoryDone { chat: str, answers: str }
+    File { file: str, path: str }
+    Info { chat: str, text: str, members: u64 }
+    Deleted { chat: str, ids: Vec<str> }
+    Reactions { chat: str, message: str, reactions: Vec<Reaction> }
+    Status { chat: str, ids: Vec<str>, status: str }
+    Presence { user: str, state: str, was: When }
+    Action { chat: str, who: str, action: str }
+    Members { chat: str, query: str, people: Vec<Person> }
+    Sent(str)
+    Found { found: Found, answers: str }
+    FindDone { answers: str, note: str }
+    Other
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+/// A text for the screen: without anything a terminal would take as a command.
+priv fn shown_at(v: std.json.Value, key: str) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, text_at(v, key), true)
+    out.to_str() ?? ""
+}
+priv fn int_at(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    x.as_i64() ?? 0
+}
+priv fn count_at(v: std.json.Value, key: str) -> u64 { std.num.max(int_at(v, key), 0).to_u64() }
+priv fn flag_at(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+priv fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+
+priv fn reactions_at(v: std.json.Value) -> Vec<Reaction> {
+    let out: Vec<Reaction> = []
+    let .Some(list) = v.get_view("reactions") else { return out }
+    for i in 0..list.len() {
+        let .Some(r) = list.at_view(i) else { continue }
+        out.push(Reaction { emoji: shown_at(r, "emoji"), count: count_at(r, "count"), mine: flag_at(r, "mine") })
+    }
+    out
+}
+
+priv fn media_at(v: std.json.Value) -> Option<Media> {
+    let .Some(m) = v.get_view("media") else { return .None }
+    if !m.is_object() { return .None }
+    let out = Media { kind: text_at(m, "kind"), file: text_at(m, "file"), path: text_at(m, "path"), w: count_at(m, "w"), h: count_at(m, "h") }
+    for key in ["anim", "play"] {
+        if m.get_view(key) is .Some(p) {
+            if !p.is_object() { continue }
+            out.play = text_at(p, "file")
+            out.play_path = text_at(p, "path")
+            out.seconds = count_at(p, "duration")
+        }
+    }
+    .Some(out)
+}
+
+priv fn poll_at(v: std.json.Value) -> Option<Poll> {
+    let .Some(p) = v.get_view("poll") else { return .None }
+    if !p.is_object() { return .None }
+    let options: Vec<str> = []
+    if p.get_view("options") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(o) { options.push(shown_at(o, "text")) } } }
+    .Some(Poll { question: shown_at(p, "question"), options, multiple: flag_at(p, "multiple") })
+}
+
+priv fn message_of(v: std.json.Value) -> Message needs { std.sys.Clock } {
+    let time = int_at(v, "time")
+    Message {
+        id: text_at(v, "id"), chat: text_at(v, "chat"), from: shown_at(v, "from"), sender: text_at(v, "sender"), mine: flag_at(v, "mine")
+        text: shown_at(v, "text"), time, when: local_when(time), edited: flag_at(v, "edited"), reactions: reactions_at(v), media: media_at(v)
+        poll: poll_at(v), status: text_at(v, "status"), forwarded: if v.get_view("forwarded") is .Some(_) { .Some(shown_at(v, "forwarded")) } else { .None }
+        reply_to: text_at(v, "reply_to"), quote: shown_at(v, "quote"), avatar: text_at(v, "avatar")
+    }
+}
+
+/// Reads one line from the helper. What is unknown or broken is `Other`.
+pub fn read_event(line: [u8]) -> Event needs { std.sys.Clock } {
+    let v = std.json.Value.parse_bytes(line) ?? return .Other
+    let answers = text_at(v, "for")
+    let chat = text_at(v, "chat")
+    match text_at(v, "ev") {
+        "auth" => match text_at(v, "state") {
+            "need_login" => .NeedLogin
+            "qr" => .Qr(text_at(v, "link"))
+            "pairing_code" => .PairingCode(shown_at(v, "code"))
+            "ready" => .Ready { name: shown_at(v, "name"), id: text_at(v, "id") }
+            "logged_out" => .LoggedOut
+            _ => .Other
+        }
+        "error" => .Error { text: shown_at(v, "text"), answers }
+        "chat" => {
+            let c = Chat { id: text_at(v, "id"), title: shown_at(v, "title"), order: int_at(v, "order"), unread: count_at(v, "unread"), photo: text_at(v, "photo"), channel: flag_at(v, "channel") }
+            if v.get_view("last") is .Some(l) {
+                c.last_from = shown_at(l, "from")
+                c.last_text = shown_at(l, "text").replace("\n", " ")
+                c.last_mine = flag_at(l, "mine")
+                c.last_time = int_at(l, "time")
+                c.last_when = local_when(c.last_time)
+            }
+            .Chat(c)
+        }
+        "message" => {
+            let m = message_of(v)
+            let place = text_at(v, "in")
+            if !place.is_empty() {
+                let who = if m.mine { "you" } else { m.from.clone() }
+                return .Found { found: Found { kind: place, chat, title: shown_at(v, "chat_title"), sub: "$who: ${m.line()}", message: m.id.clone(), when: m.when }, answers }
+            }
+            .Message { m, answers, context: flag_at(v, "context"), notify: text_at(v, "notify") }
+        }
+        "history_done" => .HistoryDone { chat, answers }
+        "file" => .File { file: text_at(v, "file"), path: text_at(v, "path") }
+        "info" => .Info { chat, text: shown_at(v, "text"), members: count_at(v, "members") }
+        "deleted" => .Deleted { chat, ids: texts_at(v, "ids") }
+        "reactions" => .Reactions { chat, message: text_at(v, "message"), reactions: reactions_at(v) }
+        "status" => .Status { chat, ids: texts_at(v, "ids"), status: text_at(v, "status") }
+        "presence" => .Presence { user: text_at(v, "user"), state: text_at(v, "state"), was: local_when(std.num.parse_i64(text_at(v, "was")) ?? 0) }
+        "action" => .Action { chat, who: shown_at(v, "who"), action: text_at(v, "action") }
+        "members" => {
+            let people: Vec<Person> = []
+            if v.get_view("people") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(p) { people.push(Person { id: text_at(p, "id"), name: shown_at(p, "name") }) } }
+            }
+            .Members { chat, query: text_at(v, "query"), people }
+        }
+        "sent" => .Sent(answers)
+        "found" => .Found { found: Found { kind: text_at(v, "kind"), chat, title: shown_at(v, "title"), sub: shown_at(v, "sub") }, answers }
+        "find_done" => .FindDone { answers, note: shown_at(v, "note") }
+        _ => .Other
+    }
+}
+
+/// A command being put together: `Command.new("read").with("chat", id).line()`.
+pub struct Command { priv out: std.bytes.Bytes }
+
+pub fn Command.new(name: str) -> Command {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cmd\":")
+    std.json.push_str(mut out, name)
+    Command { out }
+}
+
+priv fn Command.key(mut c: Command, key: str) {
+    c.out.push_byte(',')
+    std.json.push_str(mut c.out, key)
+    c.out.push_byte(':')
+}
+
+/// Adds a text, unless it is empty.
+pub fn Command.with(move c: Command, key: str, value: str) -> Command {
+    if value.is_empty() { return c }
+    c.key(key)
+    std.json.push_str(mut c.out, value)
+    c
+}
+
+pub fn Command.number(move c: Command, key: str, n: u64) -> Command { c.key(key); c.out.push_u64(n); c }
+pub fn Command.flag(move c: Command, key: str, on: bool) -> Command { c.key(key); c.out.push_str(if on { "true" } else { "false" }); c }
+
+/// The people picked with @: the text put in for each, and who.
+pub fn Command.mentions(move c: Command, people: Vec<Person>) -> Command {
+    if people.is_empty() { return c }
+    c.key("mentions")
+    c.out.push_byte('[')
+    for i in 0..people.len() {
+        if i > 0 { c.out.push_byte(',') }
+        c.out.push_str("{\"text\":")
+        std.json.push_str(mut c.out, "@${people[i].name}")
+        c.out.push_str(",\"id\":")
+        std.json.push_str(mut c.out, people[i].id)
+        c.out.push_byte('}')
+    }
+    c.out.push_byte(']')
+    c
+}
+
+pub fn Command.line(move c: Command) -> str {
+    c.out.push_str("}\n")
+    c.out.to_str() ?? ""
+}

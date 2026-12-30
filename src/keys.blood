@@ -1,0 +1,657 @@
+/// Keys and the mouse.
+namespace wansui
+
+pub enum Input {
+    Key { code: u32, mods: u8 }
+    Mouse { kind: u8, button: u8, x: u64, y: u64 }
+    Paste(str)
+}
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+pub fn Rect.has(r: Rect, x: u64, y: u64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// What a click on a part of the screen means.
+pub enum Hit { List, Row(str), Chat, Message(str), Quote(str), Reaction(str, str), Input, Method(u64), React(u64) }
+
+pub struct Zone { pub rect: Rect, pub hit: Hit }
+
+pub const REACTIONS: [str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
+
+/// A key by name, for matching.
+@derive(Copy, Eq)
+enum Named { Up, Down, Left, Right, Enter, Escape, Tab, Home, End, PageUp, PageDown, Backspace, Delete, Char(u32) }
+
+priv fn named(code: u32) -> Named {
+    if code == terminal.KEY_UP { .Up } else if code == terminal.KEY_DOWN { .Down } else if code == terminal.KEY_LEFT { .Left } else if code == terminal.KEY_RIGHT { .Right }
+    else if code == terminal.KEY_ENTER { .Enter } else if code == terminal.KEY_ESCAPE { .Escape } else if code == terminal.KEY_TAB { .Tab }
+    else if code == terminal.KEY_HOME { .Home } else if code == terminal.KEY_END { .End } else if code == terminal.KEY_PAGE_UP { .PageUp } else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+    else if code == terminal.KEY_BACKSPACE { .Backspace } else if code == terminal.KEY_DELETE { .Delete } else { .Char(code) }
+}
+
+priv fn ctrl(mods: u8) -> bool { (mods & terminal.MOD_CTRL) != 0 }
+priv fn alt(mods: u8) -> bool { (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT)) != 0 }
+
+pub fn App.handle(mut a: App, i: Input) needs { std.sys.Fs, std.sys.Env } {
+    match i {
+        .Key { code, mods } => a.key(code, mods)
+        .Mouse { kind, button, x, y } => a.mouse(kind, button, x, y)
+        .Paste(s) => a.paste(s)
+    }
+}
+
+/// Text from the clipboard, or a file dropped on the window.
+pub fn App.paste(mut a: App, s: str) needs { std.sys.Fs, std.sys.Env } {
+    if a.screen is .Phone { a.phone.insert(s.replace("\n", "")); return }
+    if !(a.screen is .Main) || !(a.over is .None) { return }
+    if a.searching { a.search.insert(s.replace("\n", " ")); a.search_changed(); return }
+    if a.find is .Some(f) { if f.typing { a.edit_find { d => d.insert(s.replace("\n", " ")) }; return } }
+    if a.current() is .None || a.focus == .List { return }
+    if a.path is .Some(p) { let d = p.clone(); d.insert(s.trim()); a.path = .Some(d); return }
+    let file = file_of(s)
+    if a.editing.is_empty() && is_file(file) { a.attached = file; a.focus = .Input; return }
+    a.focus = .Input
+    a.draft.insert(s)
+    a.suggest()
+}
+
+/// The path in what a file manager or a person gives: quotes, file://, %20 and ~ undone.
+pub fn file_of(s: str) -> str needs { std.sys.Env } {
+    let t = s.trim().clone()
+    if t.len() > 1 && (t.starts_with("'") && t.ends_with("'") || t.starts_with("\"") && t.ends_with("\"")) { t = t[1..t.len() - 1].clone() }
+    if t.starts_with("file://") {
+        let raw = std.bytes.of_str(t[7..])
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < raw.len() {
+            if raw[i] == '%' && i + 2 < raw.len() { if hex(raw[i + 1]) is .Some(x) { if hex(raw[i + 2]) is .Some(y) { out.push_byte(x * 16 + y); i += 3; continue } } }
+            out.push_byte(raw[i])
+            i += 1
+        }
+        return out.to_str() ?? t
+    }
+    if t.starts_with("~/") { return std.path.join(std.sys.Env.var("HOME") ?? "/", t[2..].clone()) }
+    t.replace("\\ ", " ")
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let c = b | 32
+    if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains("\n") { return false }
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Completes a path as far as its folder leaves no choice.
+pub fn complete(typed: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = file_of(typed)
+    let cut = full.len()
+    while cut > 0 && full.byte(cut - 1) != '/' { cut -= 1 }
+    if cut == 0 { return typed.clone() }
+    let (dir, start) = (full[..cut].clone(), full[cut..].clone())
+    let best: Option<str> = .None
+    let folder = false
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with(start) || (start.is_empty() && e.name.starts_with(".")) { continue }
+        if best is .Some(b) {
+            let n: u64 = 0
+            while n < b.len() && n < e.name.len() && b.byte(n) == e.name.byte(n) { n += 1 }
+            best = .Some(b[..b.floor_char_boundary(n)].clone())
+            folder = false
+        } else { best = .Some(e.name.clone()); folder = e.kind == .Dir }
+    }
+    let .Some(name) = best else { return typed.clone() }
+    if folder { "$dir$name/" } else { "$dir$name" }
+}
+
+/// Applies an editing key. Returns whether it was one.
+pub fn Draft.key(mut d: Draft, code: u32, mods: u8) -> bool {
+    if ctrl(mods) {
+        match named(code) {
+            .Char('w') | .Backspace => d.delete_word()
+            .Char('u') => d = Draft {}
+            .Char('a') => d.home()
+            .Char('e') => d.end()
+            .Left => d.word_left()
+            .Right => d.word_right()
+            _ => return false
+        }
+        return true
+    }
+    match named(code) {
+        .Left => if alt(mods) { d.word_left() } else { d.left() }
+        .Right => if alt(mods) { d.word_right() } else { d.right() }
+        .Home => d.home()
+        .End => d.end()
+        .Backspace => if (mods & terminal.MOD_ALT) != 0 { d.delete_word() } else { d.backspace() }
+        .Delete => d.delete()
+        _ => if types(code, mods) { d.insert(std.text.from_scalar(code)) } else { return false }
+    }
+    true
+}
+
+/// Whether a key types a character: named keys have codes in Unicode's private area or below a space.
+priv fn types(code: u32, mods: u8) -> bool { code >= 32 && code != 127 && !(code >= 0xE000 && code < 0xF900) && code < 0x110000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 }
+
+pub fn App.key(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Env } {
+    if ctrl(mods) && (code == 'c' || code == 'q') { a.quit = true; return }
+    match a.screen {
+        .Main => ()
+        _ => { a.link_key(code, mods); return }
+    }
+    if !(a.over is .None) { a.over_key(code); return }
+    if a.focus == .Input { a.input_key(code, mods); return }
+    if a.find is .Some(f) { if f.typing && a.focus == .Chat { a.find_key(code, mods); return } }
+    if a.searching && a.focus == .List { a.search_key(code, mods); return }
+    if code == '?' { a.over = .Help; a.help_top = 0; return }
+    if code == 'w' && !ctrl(mods) { a.layout = (a.layout + 1) % 3; a.jobs.push(.SaveSettings); return }
+    if code == 'b' && !ctrl(mods) {
+        a.blur = match a.blur { .Off => .Messages, .Messages => .All, .All => .Off }
+        a.say(match a.blur { .Off => "list: nothing blurred", .Messages => "list: messages blurred", .All => "list: messages, names and photos blurred" })
+        a.jobs.push(.SaveSettings)
+        return
+    }
+    if a.focus == .List { a.list_key(code, mods) } else { a.chat_key(code, mods) }
+}
+
+priv fn App.link_key(mut a: App, code: u32, mods: u8) {
+    match a.screen {
+        .Methods(n) => match named(code) {
+            .Up | .Down | .Tab | .Char('j') | .Char('k') => a.screen = .Methods(1 - n)
+            .Enter => a.link(n)
+            .Char('1') => a.link(0)
+            .Char('2') => a.link(1)
+            .Char('q') => a.quit = true
+            _ => ()
+        }
+        .Phone => match named(code) {
+            .Escape => a.screen = .Methods(1)
+            .Enter => {
+                let digits: u64 = 0
+                for c in a.phone.text.chars() { let u: u32 = c; if u >= '0' && u <= '9' { digits += 1 } }
+                if digits < 7 { a.say("write the whole number with its country code, like +62 812 3456 7890"); return }
+                let phone = a.phone.text.trim().clone()
+                a.tell(Command.new("login").with("method", "phone").with("phone", phone))
+                a.screen = .Linking
+            }
+            _ => { let _ = a.phone.key(code, mods) }
+        }
+        _ => if code == 'q' { a.quit = true }
+    }
+}
+
+priv fn App.link(mut a: App, n: u64) {
+    if n == 1 { a.screen = .Phone; return }
+    a.tell(Command.new("login").with("method", "qr"))
+    a.screen = .Linking
+}
+
+priv fn App.over_key(mut a: App, code: u32) {
+    match a.over.clone() {
+        .None => ()
+        .Help => match named(code) {
+            .Down | .Char('j') => a.help_top += 1
+            .Up | .Char('k') => a.help_top = less(a.help_top, 1)
+            _ => a.over = .None
+        }
+        .React(n) => match named(code) {
+            .Left | .Char('h') => a.over = .React(if n == 0 { 5 } else { n - 1 })
+            .Right | .Char('l') | .Tab => a.over = .React((n + 1) % 6)
+            .Enter => { a.over = .None; a.react(REACTIONS[n]) }
+            _ => { a.over = .None; if code >= '1' && code <= '6' { a.react(REACTIONS[(code - '1').to_u64()]) } }
+        }
+        .Delete(id) => {
+            a.over = .None
+            if code != 'y' && code != terminal.KEY_ENTER { return }
+            let chat = a.open.clone()
+            a.tell(Command.new("delete").with("chat", chat).with("message", id))
+        }
+        .Logout => { a.over = .None; if code == 'y' { a.tell(Command.new("logout")); a.say("logging out…") } }
+        .Links(urls) => { a.over = .None; if code >= '1' && code <= '9' { if urls.get_cloned((code - '1').to_u64()) is .Some(u) { a.jobs.push(.Open(u)) } } }
+        .Picture(id) => match named(code) {
+            .Left | .Up | .Char('h') | .Char('k') => a.next_picture(id, true)
+            .Right | .Down | .Char('l') | .Char('j') => a.next_picture(id, false)
+            .Char('O') => a.open_media(id)
+            _ => a.over = .None
+        }
+    }
+}
+
+priv fn App.next_picture(mut a: App, id: str, older: bool) {
+    let i = a.current() ?? return
+    let k = a.chats[i].find(id) ?? return
+    loop {
+        if older { if k == 0 { return }; k -= 1 } else { k += 1; if k >= a.chats[i].messages.len() { return } }
+        if a.chats[i].messages[k].media is .Some(m) { if !m.is_sound() && !m.file.is_empty() { let next = a.chats[i].messages[k].id.clone(); a.picked = next.clone(); a.over = .Picture(next); return } }
+    }
+}
+
+priv fn App.move_row(mut a: App, by: u64, up: bool) { let at = a.row_at(a.rows()); a.pick(if up { less(at, by) } else { at + by }) }
+
+priv fn App.list_key(mut a: App, code: u32, mods: u8) {
+    if ctrl(mods) { match named(code) { .Char('u') => a.move_row(8, true), .Char('d') => a.move_row(8, false), _ => () }; return }
+    match named(code) {
+        .Char('q') => a.quit = true
+        .Escape => if !a.search.is_blank() { a.search = Draft {}; a.search_changed(); let id = a.open.clone(); a.row = id } else if a.in_archive { a.leave_archive() }
+        .Left | .Backspace | .Char('h') => if a.in_archive { a.leave_archive() }
+        .Enter | .Right | .Char('l') => a.open_row()
+        .Char('i') => { a.open_row(); if a.focus == .Chat { a.focus = .Input } }
+        .Up | .Char('k') => a.move_row(1, true)
+        .Down | .Char('j') => a.move_row(1, false)
+        .PageUp => a.move_row(8, true)
+        .PageDown => a.move_row(8, false)
+        .Home | .Char('g') => a.pick(0)
+        .End | .Char('G') => a.pick(std.u64.MAX)
+        .Char('/') | .Char('s') => a.searching = true
+        .Char('n') => {
+            a.notify = match a.notify { .Text => .Name, .Name => .Off, .Off => .Text }
+            a.say(match a.notify { .Text => "notifications: who wrote and what", .Name => "notifications: who wrote, not what", .Off => "notifications: off" })
+            a.jobs.push(.SaveSettings)
+        }
+        .Char('Q') => a.over = .Logout
+        _ => ()
+    }
+}
+
+priv fn App.search_key(mut a: App, code: u32, mods: u8) {
+    match named(code) {
+        .Escape => { a.searching = false; a.search = Draft {}; a.search_changed(); let id = a.open.clone(); a.row = id }
+        .Up => a.move_row(1, true)
+        .Down => a.move_row(1, false)
+        .Enter => {
+            if !a.rows().is_empty() { a.open_row(); return }
+            // Nobody here has it: ask WhatsApp who has that number.
+            a.ask_find(true)
+            a.found_note = "asking WhatsApp who has that number…"
+        }
+        _ => if a.search.key(code, mods) { a.search_changed() }
+    }
+}
+
+// ---- the open chat ----
+
+/// The picked message, or the newest one.
+pub fn App.message(a: App) -> Option<Message> {
+    let i = a.current() ?? return .None
+    let c: view Chat = a.chats[i]
+    if c.messages.is_empty() { return .None }
+    .Some(c.messages[c.find(a.picked) ?? c.messages.len() - 1].clone())
+}
+
+priv fn App.move_message(mut a: App, older: bool) {
+    let i = a.current() ?? return
+    let n = a.chats[i].messages.len()
+    if n == 0 { return }
+    let .Some(k) = a.chats[i].find(a.picked) else { if older { a.picked = a.chats[i].messages[n - 1].id.clone() }; return }
+    if older {
+        if k == 0 { a.load_history(i, true) } else { a.picked = a.chats[i].messages[k - 1].id.clone() }
+    } else if k + 1 < n { a.picked = a.chats[i].messages[k + 1].id.clone() }
+    else if a.chats[i].part { a.load_newer(i) }
+    else { a.picked = ""; a.scroll = 0 }
+}
+
+pub fn App.scroll_by(mut a: App, lines: u64, up: bool) {
+    a.picked = ""
+    let i = a.current() ?? return
+    if !up {
+        if a.scroll == 0 { a.load_newer(i) }
+        a.scroll = less(a.scroll, lines)
+        return
+    }
+    a.scroll = std.num.min(a.scroll + lines, a.most_scroll)
+    if a.scroll == a.most_scroll { a.load_history(i, true) }
+}
+
+priv fn App.chat_key(mut a: App, code: u32, mods: u8) {
+    let .Some(i) = a.current() else { a.focus = .List; return }
+    if ctrl(mods) { match named(code) { .Char('u') => a.scroll_by(a.page, true), .Char('d') => a.scroll_by(a.page, false), .Char('v') => a.jobs.push(.Paste), _ => () }; return }
+    match named(code) {
+        .Escape => if !a.picked.is_empty() || a.find is .Some(_) { a.picked = ""; a.find = .None; a.scroll = 0 } else { a.focus = .List }
+        .Char('q') | .Char('h') | .Left | .Backspace => a.focus = .List
+        .Enter => if !a.picked.is_empty() && a.has_media() { a.act_on_media() } else { a.focus = .Input }
+        .Char('i') | .Char('a') => a.focus = .Input
+        .Up | .Char('k') => a.move_message(true)
+        .Down | .Char('j') => a.move_message(false)
+        .PageUp => a.scroll_by(a.page, true)
+        .PageDown => a.scroll_by(a.page, false)
+        .Home => { let far = a.most_scroll; a.scroll_by(far, true) }
+        .End | .Char('G') => { a.leave_part(i); a.picked = ""; a.scroll = 0 }
+        .Char('/') => a.find = .Some(Find {})
+        .Char('n') => a.find_next(true)
+        .Char('N') => a.find_next(false)
+        .Char('u') => { let id = a.chats[i].new_from.clone(); if id.is_empty() { a.say("nothing new here") } else { a.go_to(id) } }
+        .Char('r') => if a.message() is .Some(m) { a.reply_to = m.id.clone(); a.editing = ""; a.focus = .Input }
+        .Char('t') => if a.message() is .Some(m) { if m.reply_to.is_empty() { a.say("this message answers no other") } else { let id = m.reply_to.clone(); a.go_to(id) } }
+        .Char('e') => a.over = .React(0)
+        .Char('+') => a.react("👍")
+        .Char('y') => if a.message() is .Some(m) { a.copy_words(m) }
+        .Char('L') => a.open_link()
+        .Char('o') => a.act_on_media()
+        .Char('O') => { let id = a.media_message(); a.open_media(id) }
+        .Char('E') => a.start_edit()
+        .Char('D') => if a.message() is .Some(m) { a.over = .Delete(m.id.clone()) }
+        .Char('f') => { a.path = .Some(Draft {}); a.focus = .Input }
+        .Char('R') => { a.chats[i].part = false; a.chats[i].messages = []; a.chats[i].history = .New; a.load_history(i, false) }
+        _ => ()
+    }
+}
+
+priv fn App.copy_words(mut a: App, m: Message) {
+    let words = if m.poll is .Some(p) { "${p.question}\n${std.text.join(p.options, "\n")}" } else { m.text.clone() }
+    if words.is_empty() { a.say("no words in this message"); return }
+    a.jobs.push(.Copy(words))
+    a.say("copied")
+}
+
+/// The links in a text.
+pub fn links(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let after: Vec<u8> = [')', ']', '.', ',', ';', ':', '!', '?', '"', '\'', '>', '*', '_']
+    for w in s.replace("\n", " ").split(" ") {
+        let at = w.find("https://") ?? w.find("http://") ?? continue
+        let end = w.len()
+        while end > at && after.contains(w.byte(end - 1)) { end -= 1 }
+        let url = w[at..end].clone()
+        if url.len() > 8 && !out.contains(url) { out.push(url) }
+    }
+    out
+}
+
+priv fn App.open_link(mut a: App) {
+    let .Some(m) = a.message() else { return }
+    let urls = links(m.text)
+    if urls.is_empty() { a.say("no link in this message") } else if urls.len() == 1 { a.jobs.push(.Open(urls[0].clone())) } else { a.over = .Links(urls) }
+}
+
+pub fn App.react(mut a: App, emoji: str) { if a.message() is .Some(m) { a.react_to(m.id, emoji) } }
+
+pub fn App.react_to(mut a: App, id: str, emoji: str) {
+    let i = a.current() ?? return
+    let k = a.chats[i].find(id) ?? return
+    let mine = a.chats[i].messages[k].reactions.any { r => r.emoji == emoji && r.mine }
+    let chat = a.open.clone()
+    a.tell(Command.new("react").with("chat", chat).with("message", id).with("emoji", emoji).flag("on", !mine))
+}
+
+priv fn App.start_edit(mut a: App) {
+    let i = a.current() ?? return
+    let c: view Chat = a.chats[i]
+    let k = c.messages.len()
+    if c.find(a.picked) is .Some(p) { k = p + 1 }
+    while k > 0 && !(c.messages[k - 1].mine) { if !a.picked.is_empty() { a.say("only your own messages can be changed"); return }; k -= 1 }
+    if k == 0 { a.say("nothing of yours to change here"); return }
+    let m = c.messages[k - 1].clone()
+    if m.poll is .Some(_) { a.say("a poll can't be changed"); return }
+    if m.media is .Some(md) { if md.is_sound() || md.kind == "sticker" { a.say("this message has no words to change"); return } }
+    a.editing = m.id.clone()
+    a.reply_to = ""
+    a.draft = Draft.of(m.text)
+    a.focus = .Input
+}
+
+// ---- pictures and sound ----
+
+priv fn App.has_media(a: App) -> bool { if a.message() is .Some(m) { m.media is .Some(_) } else { false } }
+
+/// The picked message, or the newest with something to see or hear.
+priv fn App.media_message(a: App) -> str {
+    if !a.picked.is_empty() { return a.picked.clone() }
+    let i = a.current() ?? return ""
+    let k = a.chats[i].messages.len()
+    while k > 0 { k -= 1; if a.chats[i].messages[k].media is .Some(_) { return a.chats[i].messages[k].id.clone() } }
+    ""
+}
+
+priv fn App.media_of(a: App, id: str) -> Option<Media> {
+    let i = a.current() ?? return .None
+    let k = a.chats[i].find(id) ?? return .None
+    a.chats[i].messages[k].media.clone()
+}
+
+/// Shows a picture big, or plays a video or sound.
+pub fn App.act_on_media(mut a: App) {
+    let id = a.media_message()
+    let .Some(m) = a.media_of(id) else { a.say("no picture or sound here"); return }
+    if !m.moves() { a.picked = id.clone(); a.over = .Picture(id); return }
+    if m.is_sound() && a.playing == id { a.playing = ""; a.jobs.push(.StopSound); return }
+    if m.play.is_empty() { a.say("this can only be played on your phone"); return }
+    if !m.play_path.is_empty() { a.play_file(id, m.kind, m.play_path); return }
+    a.say("loading…")
+    a.fetch(m.play, .Play(id), m.kind)
+}
+
+/// Asks for a file that something is waiting for, also when it was asked for before and did not come.
+priv fn App.fetch(mut a: App, file: str, move then: Then, kind: str) {
+    a.waiting.push(Waiting { file: file.clone(), then: move then, kind: kind.clone() })
+    a.asked.insert(file.clone())
+    a.tell(Command.new("download").with("file", file))
+}
+
+pub fn App.play_file(mut a: App, id: str, kind: str, path: str) {
+    a.note = ""
+    if kind == "voice" || kind == "audio" { a.playing = id.clone(); a.jobs.push(.Sound(path.clone())) } else { a.jobs.push(.Video(path.clone(), kind == "gif")) }
+}
+
+/// Opens a picture or video in the desktop's own program.
+pub fn App.open_media(mut a: App, id: str) {
+    let .Some(m) = a.media_of(id) else { a.say("no picture here"); return }
+    let (file, path) = if m.play.is_empty() { (m.file.clone(), m.path.clone()) } else { (m.play.clone(), m.play_path.clone()) }
+    if !path.is_empty() { a.jobs.push(.Open(path)) } else if !file.is_empty() { a.say("loading…"); a.fetch(file, .Open, m.kind) }
+}
+
+// ---- finding words in the chat ----
+
+priv fn App.edit_find(mut a: App, f: (mut Draft) -> ()) {
+    let .Some(old) = a.find else { return }
+    let d = old.text.clone()
+    f(mut d)
+    a.find = .Some(Find { text: d, typing: true, looking: 0 })
+    a.picked = a.match_from(.None, true) ?? ""
+    a.scroll = 0
+}
+
+priv fn App.find_key(mut a: App, code: u32, mods: u8) {
+    match named(code) {
+        .Escape => { a.find = .None; a.picked = "" }
+        .Up => a.find_next(true)
+        .Down => a.find_next(false)
+        .Enter => {
+            let .Some(f) = a.find else { return }
+            if f.text.is_blank() { a.find = .None; return }
+            let text = f.text.clone()
+            a.find = .Some(Find { text, typing: false, looking: 0 })
+            if a.picked.is_empty() { a.find_next(true) }
+        }
+        _ => a.edit_find { d => { let _ = d.key(code, mods) } }
+    }
+}
+
+/// The next message with the words, older or newer than `at`.
+priv fn App.match_from(a: App, at: Option<u64>, older: bool) -> Option<str> {
+    let .Some(f) = a.find else { return .None }
+    let words = std.text.lower(f.text.text.trim())
+    let i = a.current() ?? return .None
+    if words.is_empty() { return .None }
+    let c: view Chat = a.chats[i]
+    let k = if at is .Some(x) { x } else { c.messages.len() }
+    loop {
+        if older { if k == 0 { return .None }; k -= 1 } else { k += 1; if k >= c.messages.len() { return .None } }
+        let m: view Message = c.messages[k]
+        let said = if m.poll is .Some(p) { p.question.clone() } else { m.text.clone() }
+        if std.text.lower(said).contains(words) { return .Some(m.id.clone()) }
+    }
+}
+
+pub fn App.find_next(mut a: App, older: bool) {
+    let i = a.current() ?? return
+    let .Some(f) = a.find else { a.say("nothing searched yet: / looks for words in this chat"); return }
+    let (text, typing, looking) = (f.text.clone(), f.typing, f.looking)
+    let words = text.text.trim().clone()
+    if words.is_empty() { return }
+    if a.match_from(a.chats[i].find(a.picked), older) is .Some(id) {
+        a.picked = id
+        a.find = .Some(Find { text, typing, looking: 0 })
+        a.note = ""
+        return
+    }
+    let on: u64 = 0
+    if !older { a.say("no newer message with \"$words\"") }
+    else if a.chats[i].history == .Complete || a.chats[i].part { a.say("no older message with \"$words\"") }
+    else if looking >= 40 { a.say("not in ${a.chats[i].messages.len()} messages back; n looks further") }
+    else { on = looking + 1; a.say("looking for \"$words\" in older messages…") }
+    a.find = .Some(Find { text, typing, looking: on })
+    if on > 0 { a.load_history(i, true) }
+}
+
+// ---- writing ----
+
+priv fn App.input_key(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Env } {
+    if ctrl(mods) && code == 'v' { a.jobs.push(.Paste); return }
+    if a.path is .Some(p) {
+        let d = p.clone()
+        match named(code) {
+            .Escape => { a.path = .None; a.focus = .Chat; return }
+            .Tab => d = Draft.of(complete(d.text))
+            .Enter => {
+                let file = file_of(d.text)
+                if is_file(file) { a.attached = file; a.path = .None } else { a.say("there is no such file") }
+                return
+            }
+            _ => { let _ = d.key(code, mods) }
+        }
+        a.path = .Some(d)
+        return
+    }
+    if !a.suggested.is_empty() {
+        match named(code) {
+            .Up => { a.suggest_at = less(a.suggest_at, 1); return }
+            .Down => { a.suggest_at = std.num.min(a.suggest_at + 1, a.suggested.len() - 1); return }
+            .Escape => { a.suggested = []; return }
+            .Tab | .Enter => { a.take_suggested(); return }
+            _ => ()
+        }
+    }
+    match named(code) {
+        .Escape => {
+            if !a.editing.is_empty() { a.editing = ""; a.draft = Draft {} }
+            else if !a.attached.is_empty() { a.attached = ""; return }
+            else if !a.reply_to.is_empty() { a.reply_to = ""; return }
+            a.focus = .Chat
+        }
+        .Enter => if alt(mods) { a.draft.insert("\n") } else { a.send() }
+        .PageUp => a.scroll_by(a.page, true)
+        .PageDown => a.scroll_by(a.page, false)
+        _ => if ctrl(mods) && code == 'j' { a.draft.insert("\n") } else if a.draft.key(code, mods) { a.suggest() }
+    }
+}
+
+/// Asks who in the group the @word being typed could be.
+priv fn App.suggest(mut a: App) {
+    a.suggested = []
+    a.suggest_for = "-"
+    let i = a.current() ?? return
+    if !a.chats[i].is_group() { return }
+    let .Some((_, word)) = a.draft.mention() else { return }
+    a.suggest_for = word.clone()
+    let chat = a.open.clone()
+    a.tell(Command.new("members").with("chat", chat).with("query", word))
+}
+
+priv fn App.take_suggested(mut a: App) {
+    let p = a.suggested[a.suggest_at].clone()
+    a.suggested = []
+    let .Some((from, _)) = a.draft.mention() else { return }
+    a.draft.put_mention(from, p.name)
+    a.mentions.push(p)
+}
+
+/// The people picked with @ who are still in the text, in its order.
+priv fn mentioned(text: str, people: Vec<Person>) -> Vec<Person> {
+    let at: Vec<(u64, Person)> = []
+    for p in people {
+        let name = "@${p.name}"
+        let from: u64 = 0
+        for (k, q) in at { if q.name == p.name && k >= from { from = k + name.len() } }
+        if (try text.find_from(name, from)) is .Ok(k) { at.push((k, p.clone())) }
+    }
+    at.sort_by { x, y => x.0.cmp(y.0) }
+    [p.clone() for (_, p) in at]
+}
+
+pub fn App.send(mut a: App) {
+    let i = a.current() ?? return
+    if !a.online { a.say("not connected yet"); return }
+    let chat = a.open.clone()
+    let text = a.draft.text.trim().clone()
+    if text.is_empty() && a.attached.is_empty() { return }
+    if !a.editing.is_empty() {
+        let id = std.mem.take(mut a.editing)
+        a.tell(Command.new("edit").with("chat", chat).with("message", id).with("text", text))
+        a.draft = Draft {}
+        return
+    }
+    let id = a.new_id("send")
+    let reply = std.mem.take(mut a.reply_to)
+    if a.attached.is_empty() {
+        let people = mentioned(text, a.mentions)
+        let line = Command.new("send").with("id", id).with("chat", chat).with("text", text).with("reply_to", reply).mentions(people).line()
+        a.out.push(line.clone())
+        a.outgoing.push(Outgoing { id, chat, text, reply_to: reply, line })
+    } else {
+        let path = std.mem.take(mut a.attached)
+        let line = Command.new("send_file").with("id", id).with("chat", chat).with("path", path).with("caption", text).with("reply_to", reply).line()
+        a.out.push(line.clone())
+        a.outgoing.push(Outgoing { id, chat, text, file: path, reply_to: reply, line })
+    }
+    a.draft = Draft {}
+    a.mentions = []
+    a.suggested = []
+    a.leave_part(i)
+    a.picked = ""
+    a.scroll = 0
+}
+
+// ---- the mouse ----
+
+pub fn App.mouse(mut a: App, kind: u8, button: u8, x: u64, y: u64) {
+    let hit: Option<Hit> = .None
+    for z in a.zones { if z.rect.has(x, y) { hit = .Some(z.hit.clone()) } }
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let up = kind == terminal.MOUSE_SCROLL_UP
+        if a.over is .Help { a.help_top = if up { less(a.help_top, 3) } else { a.help_top + 3 }; return }
+        if !(a.over is .None) { return }
+        if hit is .Some(.List) | .Some(.Row(_)) { a.move_row(1, up) } else { a.scroll_by(3, up) }
+        return
+    }
+    if kind != terminal.MOUSE_PRESS { return }
+    if !(a.over is .None) {
+        let on = if hit is .Some(.React(n)) { Option<u64>.Some(n) } else { Option<u64>.None }
+        a.over = .None
+        if on is .Some(n) { a.react(REACTIONS[n]) }
+        return
+    }
+    if button == 2 { if a.screen is .Main { a.focus = .List }; return }
+    if button != 0 { return }
+    let .Some(h) = hit else { return }
+    match h {
+        .List => a.focus = .List
+        .Row(key) => if a.row == key || key == "archive" { a.focus = .List; a.row = key; a.open_row() } else { a.row = key.clone(); a.focus = .List; if a.chat(key) is .Some(_) { a.show(key) } }
+        .Chat => if a.current() is .Some(_) { a.focus = .Chat }
+        .Message(id) => { let again = a.picked == id && a.focus == .Chat; a.focus = .Chat; a.picked = id; if again && a.has_media() { a.act_on_media() } }
+        .Quote(id) => { a.focus = .Chat; a.go_to(id) }
+        .Reaction(id, emoji) => a.react_to(id, emoji)
+        .Input => if a.current() is .Some(_) { a.focus = .Input }
+        .Method(n) => a.link(n)
+        .React(_) => ()
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}

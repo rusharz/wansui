@@ -1,0 +1,12 @@
+namespace wansui
+
+/// The sum is of a code that a decoder written apart from this one read back from the screen.
+test "a login link gives the code that was read back" {
+    let .Some(q) = qr_code("2@Zk3vQm8sT1xYb7Lr0pNcWd5uHgJfKeAiOqXyRtUvBnMz,s4fE9dC2bA7gH1jK6lM3nP8qR5tV0wXyZ,aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789ab,QwErTyUiOp==") else { fail std.NotFound {} }
+    assert q.size == 41
+    let h: u64 = 7
+    for y in 0..q.size { for x in 0..q.size { h = (h * 31 + if q.at(x, y) { 1 } else { 0 }) % 1_000_000_007 } }
+    assert h == 958667264
+}
+
+test "a text too long for any code gives none" { assert qr_code(std.text.join(Vec.filled(3000, "x"), "")) is .None }

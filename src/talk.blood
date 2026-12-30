@@ -1,0 +1,188 @@
+/// An open chat as lines: names, times, text, pictures, polls, reactions.
+namespace wansui
+
+/// The colour that leaves the terminal's own.
+pub const PLAIN: u32 = 0x1000000
+pub const ACCENT: u32 = 0xFF5050
+pub const DIM: u32 = 0x8A8A94
+pub const GREEN: u32 = 0x5AD278
+pub const PICKED: u32 = 0x2C2C36
+pub const FIELD: u32 = 0x1E1E26
+
+pub struct Span { pub s: str, pub fg: u32 = PLAIN, pub bold: bool = false, pub bg: u32 = PLAIN }
+
+/// One row of a picture.
+@derive(Copy)
+pub struct Strip { pub row: u64, pub cols: u64, pub rows: u64 }
+
+pub struct Chip { pub x: u64, pub w: u64, pub emoji: str }
+
+pub struct Line {
+    pub message: Option<u64> = .None
+    pub spans: Vec<Span> = []
+    /// Shown at the right end of the row.
+    pub right: Vec<Span> = []
+    pub strip: Option<Strip> = .None
+    /// The sender's picture starts at this line.
+    pub face: bool = false
+    /// The message a click on this quote goes to.
+    pub quote: str = ""
+    pub chips: Vec<Chip> = []
+}
+
+pub fn wide(s: str) -> u64 { std.text.str_width(s) }
+
+pub fn wrapped(s: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let text = s.trim_end().clone()
+    if text.is_empty() { return out }
+    while at <= text.len() {
+        let before = at
+        let l = ui.tokens.next_wrapped_line(text, std.num.max(w, 1), mut at)
+        out.push(text[l.start..l.end].clone())
+        if at >= text.len() || at == before { break }
+    }
+    out
+}
+
+/// A name's own colour, the same each time.
+pub fn name_colour(name: str) -> u32 {
+    let colours: [u32; 8] = [0xE8913D, 0x5BB065, 0x5A84E0, 0xC065C8, 0x3FB5B0, 0xD8655F, 0xA8973A, 0x8B7BE0]
+    let h: u64 = 7
+    for b in std.bytes.of_str(name) { h = (h * 31 + b.to_u64()) % 1_000_003 }
+    colours[h % 8]
+}
+
+pub fn clock_of(seconds: u64) -> str { let s = seconds % 60; "${seconds / 60}:${if s < 10 { "0" } else { "" }}$s" }
+
+priv fn say_line(k: u64, s: str, fg: u32 = PLAIN, bold: bool = false) -> Line { Line { message: .Some(k), spans: [Span { s: s.clone(), fg, bold }] } }
+priv fn middle(s: str) -> Line { Line { spans: [Span { s: s.clone(), fg: DIM }] } }
+
+priv fn ticks(status: str) -> Span {
+    match status {
+        "read" => Span { s: "✓✓", fg: ACCENT }
+        "delivered" => Span { s: "✓✓", fg: DIM }
+        "sent" => Span { s: "✓", fg: DIM }
+        "failed" => Span { s: "not sent", fg: ACCENT }
+        _ => Span { s: "…", fg: DIM }
+    }
+}
+
+/// The cells a message's picture takes in a column `w` wide.
+priv fn App.picture_cells(mut a: App, md: Media, w: u64) -> (u64, u64) {
+    let (most_w, most_h) = if md.kind == "sticker" { (std.num.min(w, 16), 8u64) } else { (std.num.min(w, 46), 16u64) }
+    // Its real size once it is here; before that what the message says, so that nothing jumps.
+    let (pw, ph) = if md.w > 0 && md.h > 0 { (md.w, md.h) } else if a.album.find(md.path) is .Some(i) { (a.album.pictures[i].kept.w.to_u64(), a.album.pictures[i].kept.h.to_u64()) } else { (320u64, 240u64) }
+    a.album.cells(pw, ph, most_w, most_h)
+}
+
+/// The open chat `i` in lines `w` cells wide.
+pub fn App.talk(mut a: App, i: u64, w: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    match a.chats[i].history {
+        .Complete => out.push(middle("· start of what is here ·"))
+        .Loading => out.push(middle("loading…"))
+        .New | .Loaded => ()
+    }
+    let n = a.chats[i].messages.len()
+    let group = a.chats[i].is_group()
+    for k in 0..n {
+        let m = a.chats[i].messages[k].clone()
+        let new_day = k == 0 || a.chats[i].messages[k - 1].when.day != m.when.day
+        let new_here = !a.chats[i].new_from.is_empty() && a.chats[i].new_from == m.id
+        if new_day && m.time > 0 {
+            out.push(Line {})
+            out.push(middle("── ${if m.when.day == a.today { "today" } else { m.when.short(a.today) }} ──"))
+        }
+        if new_here { out.push(Line {}); out.push(Line { spans: [Span { s: "──────── new ────────", fg: ACCENT }] }) }
+        let same = !new_day && !new_here && k > 0 && a.chats[i].messages[k - 1].sender == m.sender && a.chats[i].messages[k - 1].mine == m.mine && m.time - a.chats[i].messages[k - 1].time < 300
+        if !same {
+            out.push(Line {})
+            let who = if m.mine { a.my_name.clone() } else { m.from.clone() }
+            let fg = if m.mine { ACCENT } else if group { name_colour(m.from) } else { PLAIN }
+            let right: Vec<Span> = if m.mine { [] } else { [Span { s: m.when.clock(), fg: DIM }] }
+            out.push(Line { message: .Some(k), spans: [Span { s: ui.tokens.fit(who, less(w, 8), .Right).trim_end().clone(), fg, bold: true }], right, face: true })
+        }
+        if !m.reply_to.is_empty() {
+            let said = ""
+            let who = ""
+            if a.chats[i].find(m.reply_to) is .Some(t) { let q: view Message = a.chats[i].messages[t]; who = if q.mine { a.my_name.clone() } else { q.from.clone() }; said = q.line() }
+            else if a.context.find_index({ x => x.id == m.reply_to }) is .Some(t) { who = if a.context[t].mine { a.my_name.clone() } else { a.context[t].from.clone() }; said = a.context[t].line() }
+            else {
+                let key = "get ${m.reply_to}"
+                if a.online && !a.asked.contains(key) { a.asked.insert(key); let chat = a.open.clone(); a.tell(Command.new("get").with("chat", chat).with("message", m.reply_to)) }
+            }
+            if !m.quote.is_empty() { said = m.quote.replace("\n", " ") }
+            if said.is_empty() { said = "…" }
+            let words = if who.is_empty() { said } else { "$who: $said" }
+            out.push(Line { message: .Some(k), spans: [Span { s: "┃ ", fg: ACCENT }, Span { s: ui.tokens.fit(words, less(w, 3), .Right).trim_end().clone(), fg: DIM }], quote: m.reply_to.clone() })
+        }
+        if m.forwarded is .Some(f) { out.push(say_line(k, if f.is_empty() { "↪ forwarded" } else { "↪ forwarded from $f" }, DIM)) }
+        let words = m.text.clone()
+        if m.media is .Some(md) {
+            if md.is_sound() {
+                let on = a.playing == m.id
+                let what = if md.kind == "voice" { "voice message" } else { "audio" }
+                out.push(Line { message: .Some(k), spans: [
+                    Span { s: if on { "■ " } else { "▶ " }, fg: ACCENT }, Span { s: "$what " }
+                    Span { s: "${clock_of(md.seconds)}  ${if on { "playing, enter stops" } else { "enter plays" }}", fg: DIM }
+                ] })
+            } else if !md.file.is_empty() {
+                let (cols, rows) = a.picture_cells(md, w)
+                for r in 0..rows { out.push(Line { message: .Some(k), strip: .Some(Strip { row: r, cols, rows }) }) }
+            }
+            if !md.is_sound() && md.moves() {
+                let what = match md.kind { "gif" => "GIF", "round" => "video message", _ => "video" }
+                out.push(say_line(k, "▶ $what${if md.seconds > 0 { " ${clock_of(md.seconds)}" } else { "" }}  enter plays", DIM))
+            }
+        }
+        if m.poll is .Some(p) {
+            for l in wrapped("📊 ${p.question}", w) { out.push(say_line(k, l, PLAIN, true)) }
+            for o in p.options { out.push(Line { message: .Some(k), spans: [Span { s: if p.multiple { "☐ " } else { "○ " }, fg: DIM }, Span { s: ui.tokens.fit(o, less(w, 3), .Right).trim_end().clone() }] }) }
+            out.push(say_line(k, "poll · vote on your phone", DIM))
+            words = ""
+        }
+        for l in wrapped(words, w) { out.push(say_line(k, l)) }
+        if m.edited {
+            let last = out.len() - 1
+            let used: u64 = 0
+            for s in out[last].spans { used += wide(s.s) }
+            if out[last].message == .Some(k) && out[last].strip is .None && !out[last].face && used + 8 <= w { out[last].spans.push(Span { s: " edited", fg: DIM }) } else { out.push(say_line(k, "edited", DIM)) }
+        }
+        // Ours: when and how far, once for a run that got equally far in the same minute.
+        let next_same = k + 1 < n && a.chats[i].messages[k + 1].mine && a.chats[i].messages[k + 1].status == m.status && a.chats[i].messages[k + 1].when == m.when
+        if m.mine && !next_same {
+            let marks: Vec<Span> = [Span { s: "${m.when.clock()} ", fg: DIM }]
+            if !m.status.is_empty() { marks.push(ticks(m.status)) }
+            let need: u64 = 1
+            for s in marks { need += wide(s.s) }
+            let last = out.len() - 1
+            for s in out[last].spans { need += wide(s.s) }
+            if out[last].message == .Some(k) && out[last].strip is .None && need <= w { out[last].right = marks } else { out.push(Line { message: .Some(k), right: marks }) }
+        }
+        if !m.reactions.is_empty() {
+            let line = Line { message: .Some(k) }
+            let x: u64 = 0
+            for r in m.reactions {
+                let s = " ${r.emoji} ${r.count} "
+                let need = wide(s) + 1
+                if x > 0 && x + need > w { out.push(line); line = Line { message: .Some(k) }; x = 0 }
+                line.chips.push(Chip { x, w: need - 1, emoji: r.emoji.clone() })
+                line.spans.push(Span { s, bg: if r.mine { 0x782C34 } else { 0x2C2C34 } })
+                line.spans.push(Span { s: " " })
+                x += need
+            }
+            out.push(line)
+        }
+    }
+    let first = true
+    for o in a.outgoing {
+        if o.chat != a.open { continue }
+        if first { out.push(Line {}); first = false }
+        for l in wrapped(if o.file.is_empty() { o.text.clone() } else { "📎 ${file_name(o.file)}  ${o.text}" }, less(w, 10)) { out.push(Line { spans: [Span { s: l.clone(), fg: DIM }] }) }
+        let last = out.len() - 1
+        out[last].right = [ticks("sending")]
+    }
+    out
+}

@@ -1,0 +1,23 @@
+namespace wansui
+
+test "a draft edits whole characters" {
+    let d = Draft.of("hi 👋🏽")
+    d.backspace()
+    assert d.text == "hi "
+    d.insert("a\tb\x1b[31m\r\nc")
+    assert d.text == "hi a    b[31m\nc"
+    d.home()
+    d.delete()
+    assert d.text == "hi a    b[31m\n"
+    d.delete_word()
+    assert d.text == "hi a    "
+}
+
+test "an @ starts a mention only at a word's start" {
+    assert Draft.of("mail me@home").mention() is .None
+    let d = Draft.of("hey @an")
+    let .Some((from, word)) = d.mention() else { assert false; return }
+    assert from == 4 && word == "an"
+    d.put_mention(from, "Ana Lee")
+    assert d.text == "hey @Ana Lee " && d.at == d.text.len()
+}

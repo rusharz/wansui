@@ -1,0 +1,245 @@
+/// QR codes, for linking: bytes, error correction level L, the smallest of the 40 sizes that fits.
+namespace wansui
+
+/// Error correction bytes in each block, and blocks, by version from 1.
+priv const EC_BYTES: [u64; 40] = [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+priv const BLOCKS: [u64; 40] = [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25]
+
+pub struct Qr {
+    pub size: u64
+    priv dark: Vec<bool>
+    /// Squares that are part of the frame and carry no data.
+    priv fixed: Vec<bool>
+}
+
+pub fn Qr.at(q: Qr, x: u64, y: u64) -> bool { x < q.size && y < q.size && q.dark[y * q.size + x] }
+
+priv fn Qr.set(mut q: Qr, x: u64, y: u64, on: bool) { let i = y * q.size + x; q.dark[i] = on; q.fixed[i] = true }
+
+/// Bits a version has for data and error correction together.
+priv fn raw_bits(v: u64) -> u64 {
+    let n = (16 * v + 128) * v + 64
+    if v >= 2 {
+        let a = v / 7 + 2
+        n -= (25 * a - 10) * a - 55
+        if v >= 7 { n -= 36 }
+    }
+    n
+}
+
+priv fn data_bytes(v: u64) -> u64 { raw_bits(v) / 8 - EC_BYTES[v - 1] * BLOCKS[v - 1] }
+
+/// Multiplies in the field QR's error correction works in.
+priv fn times(a: u8, b: u8) -> u8 {
+    let z: u32 = 0
+    for i in 0..8u64 {
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        if ((b >> (7 - i).to_u8()) & 1) != 0 { z = z ^ a.to_u32() }
+    }
+    z.to_u8()
+}
+
+priv fn divisor(degree: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(degree, 0)
+    out[degree - 1] = 1
+    let root: u8 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            out[j] = times(out[j], root)
+            if j + 1 < degree { let next = out[j + 1]; out[j] = out[j] ^ next }
+        }
+        root = times(root, 2)
+    }
+    out
+}
+
+priv fn remainder(data: [u8], by: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(by.len(), 0)
+    for b in data {
+        let factor = b ^ out[0]
+        for j in 0..by.len() {
+            let next: u8 = if j + 1 < by.len() { out[j + 1] } else { 0 }
+            out[j] = next ^ times(by[j], factor)
+        }
+    }
+    out
+}
+
+/// The text as data bytes, in blocks with their error correction, mixed as they are drawn.
+priv fn codewords(text: [u8], v: u64) -> Vec<u8> {
+    let room = data_bytes(v)
+    let bits: Vec<bool> = []
+    let put = 0u64
+    push_bits(mut bits, 4, 4)
+    push_bits(mut bits, text.len(), if v < 10 { 8 } else { 16 })
+    for b in text { push_bits(mut bits, b.to_u64(), 8) }
+    while put < 4 && bits.len() < room * 8 { bits.push(false); put += 1 }
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let data: Vec<u8> = []
+    for i in 0..bits.len() / 8 {
+        let b: u8 = 0
+        for k in 0..8u64 { b = (b << 1) | (if bits[i * 8 + k] { 1 } else { 0 }) }
+        data.push(b)
+    }
+    let pad: u8 = 0xEC
+    while data.len() < room { data.push(pad); pad = pad ^ (0xEC ^ 0x11) }
+
+    let (blocks, ec) = (BLOCKS[v - 1], EC_BYTES[v - 1])
+    let raw = raw_bits(v) / 8
+    let short_blocks = blocks - raw % blocks
+    let short_len = raw / blocks - ec
+    let by = divisor(ec)
+    let parts: Vec<Vec<u8>> = []
+    let checks: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for i in 0..blocks {
+        let n = short_len + if i < short_blocks { 0 } else { 1 }
+        let part = data.view_of()[at..at + n].to_vec()
+        checks.push(remainder(part, by))
+        parts.push(part)
+        at += n
+    }
+    let out: Vec<u8> = []
+    for i in 0..short_len + 1 { for p in parts { if i < p.len() { out.push(p[i]) } } }
+    for i in 0..ec { for c in checks { out.push(c[i]) } }
+    out
+}
+
+priv fn push_bits(mut out: Vec<bool>, value: u64, n: u64) { for i in 0..n { out.push(((value >> (n - 1 - i)) & 1) != 0) } }
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn Qr.finder(mut q: Qr, cx: u64, cy: u64) {
+    for y in 0..q.size { for x in 0..q.size {
+        let d = std.num.max(apart(x, cx), apart(y, cy))
+        if d <= 4 { q.set(x, y, d != 2 && d != 4) }
+    } }
+}
+
+priv fn align_places(v: u64) -> Vec<u64> {
+    if v == 1 { return [] }
+    let n = v / 7 + 2
+    let step = (v * 8 + n * 3 + 5) / (n * 4 - 4) * 2
+    let out: Vec<u64> = [6]
+    for i in 0..n - 1 { out.push(v * 4 + 10 - (n - 2 - i) * step) }
+    out
+}
+
+priv fn Qr.frame(mut q: Qr, v: u64) {
+    let last = q.size - 7
+    for i in 0..q.size { q.set(6, i, i % 2 == 0); q.set(i, 6, i % 2 == 0) }
+    q.finder(3, 3)
+    q.finder(q.size - 4, 3)
+    q.finder(3, q.size - 4)
+    let places = align_places(v)
+    for cy in places { for cx in places {
+        if (cx == 6 && cy == 6) || (cx == 6 && cy == last) || (cx == last && cy == 6) { continue }
+        for y in cy - 2..cy + 3 { for x in cx - 2..cx + 3 { q.set(x, y, std.num.max(apart(x, cx), apart(y, cy)) != 1) } }
+    } }
+    q.format(0)
+    if v >= 7 {
+        let rem = v
+        for _ in 0..12u64 { rem = (rem << 1) ^ ((rem >> 11) * 0x1F25) }
+        let bits = (v << 12) | rem
+        for i in 0..18u64 {
+            let on = ((bits >> i) & 1) != 0
+            let (a, b) = (q.size - 11 + i % 3, i / 3)
+            q.set(a, b, on)
+            q.set(b, a, on)
+        }
+    }
+}
+
+priv fn Qr.format(mut q: Qr, mask: u64) {
+    let data: u64 = 8 | mask
+    let rem = data
+    for _ in 0..10u64 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
+    let bits = ((data << 10) | rem) ^ 0x5412
+    let n = q.size
+    for i in 0..15u64 {
+        let on = ((bits >> i) & 1) != 0
+        if i < 6 { q.set(8, i, on) } else if i < 8 { q.set(8, i + 1, on) } else if i == 8 { q.set(7, 8, on) } else { q.set(14 - i, 8, on) }
+        if i < 8 { q.set(n - 1 - i, 8, on) } else { q.set(8, n - 15 + i, on) }
+    }
+    q.set(8, n - 8, true)
+}
+
+priv fn Qr.fill(mut q: Qr, data: Vec<u8>) {
+    let i: u64 = 0
+    let right = q.size - 1
+    loop {
+        if right == 6 { right = 5 }
+        for k in 0..q.size {
+            let up = ((right + 1) & 2) == 0
+            let y = if up { q.size - 1 - k } else { k }
+            for j in 0..2u64 {
+                let at = y * q.size + right - j
+                if q.fixed[at] || i >= data.len() * 8 { continue }
+                q.dark[at] = ((data[i / 8] >> (7 - i % 8).to_u8()) & 1) != 0
+                i += 1
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+    }
+}
+
+priv fn Qr.mask(mut q: Qr, m: u64) {
+    for y in 0..q.size { for x in 0..q.size {
+        let i = y * q.size + x
+        if q.fixed[i] { continue }
+        let flip = match m {
+            0 => (x + y) % 2 == 0, 1 => y % 2 == 0, 2 => x % 3 == 0, 3 => (x + y) % 3 == 0, 4 => (x / 3 + y / 2) % 2 == 0
+            5 => x * y % 2 + x * y % 3 == 0, 6 => (x * y % 2 + x * y % 3) % 2 == 0, _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+        }
+        if flip { q.dark[i] = !q.dark[i] }
+    } }
+}
+
+/// How hard the code is to read: long runs, blocks of one colour, false corners, and an uneven mix.
+priv fn Qr.penalty(q: Qr) -> u64 {
+    let score: u64 = 0
+    let n = q.size
+    for turn in [false, true] { for a in 0..n {
+        let run: u64 = 0
+        let last: Option<bool> = .None
+        // The last eleven squares, for a finder's 1:1:3:1:1 with four light ones on a side.
+        let seen: u64 = 0
+        for b in 0..n {
+            let on = if turn { q.at(a, b) } else { q.at(b, a) }
+            if last == .Some(on) { run += 1; if run == 5 { score += 3 } else if run > 5 { score += 1 } } else { run = 1; last = .Some(on) }
+            seen = ((seen << 1) | (if on { 1 } else { 0 })) & 0x7FF
+            if b >= 10 && (seen == 0x5D0 || seen == 0x05D) { score += 40 }
+        }
+    } }
+    let dark: u64 = 0
+    for y in 0..n { for x in 0..n {
+        let on = q.at(x, y)
+        if on { dark += 1 }
+        if x + 1 < n && y + 1 < n && on == q.at(x + 1, y) && on == q.at(x, y + 1) && on == q.at(x + 1, y + 1) { score += 3 }
+    } }
+    score + apart(dark * 20, n * n * 10) / (n * n) * 10
+}
+
+/// The code for `text`, or `None` where it is too long for one.
+pub fn qr_code(text: str) -> Option<Qr> {
+    let bytes = std.bytes.of_str(text)
+    let v: u64 = 1
+    while v <= 40 && 4 + (if v < 10 { 8u64 } else { 16u64 }) + bytes.len() * 8 > data_bytes(v) * 8 { v += 1 }
+    if v > 40 { return .None }
+    let size = v * 4 + 17
+    let q = Qr { size, dark: Vec.filled(size * size, false), fixed: Vec.filled(size * size, false) }
+    q.frame(v)
+    q.fill(codewords(bytes, v))
+    let (best, least) = (0u64, std.u64.MAX)
+    for m in 0..8u64 {
+        q.mask(m)
+        q.format(m)
+        let p = q.penalty()
+        if p < least { least = p; best = m }
+        q.mask(m)
+    }
+    q.mask(best)
+    q.format(best)
+    .Some(q)
+}

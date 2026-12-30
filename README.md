@@ -1,0 +1,61 @@
+# wansui
+
+WhatsApp in the terminal, written in [Blood](https://github.com/anomalyco/blood). A WhatsApp-only
+remake of [underchat](https://github.com/tarilka0gg/underchat).
+
+Chats with unread counts, pictures (real pixels in kitty, Ghostty and underterm, half blocks elsewhere),
+answers, reactions, editing, deleting, @mentions, files, voice messages, search, notifications,
+typing and online state, the pinned and archived chats of your phone, and a blur for the
+chat list (`b`). `?` shows every key.
+
+## Install
+
+    ./install.sh
+
+It builds two programs and puts them in `~/.local/bin` (or in `$BIN`). It needs Blood, Clang 16+ and Go.
+
+- **wansui** is all of the app, in Blood.
+- **uc-whatsapp**, in `helper/`, is underchat's own helper, unchanged. It does WhatsApp's encryption
+  and protocol, through the Go library [whatsmeow](https://github.com/tulir/whatsmeow).
+
+wansui looks for the helper in `$WANSUI_HELPER`, then beside itself, then in the `PATH`.
+
+Then run `wansui`, and link it like WhatsApp Web: by QR code or with your phone number.
+WhatsApp does not support other clients, and may block accounts that use them.
+
+Optional: `mpv` for sound and video, `wl-clipboard` or `xclip` to paste pictures, `notify-send` and
+`xdg-open`.
+
+## Files
+
+| | |
+|---|---|
+| `~/.local/share/wansui/whatsapp/` | the login and the messages. Whoever has it can read your WhatsApp. |
+| `~/.local/share/wansui/helper.log` | what the helper reports |
+| `~/.config/wansui/config` | notifications, blur and layout |
+
+## Not here
+
+From underchat: Telegram, Discord, calls, several accounts, the command line and MCP server, more
+windows on one session, video inside the terminal, and the sticker and GIF picker. Polls can be
+read, not voted in.
+
+## Working on it
+
+    blood check && blood lint && blood test
+    cd helper && go test ./...
+
+`tests/fake_helper.py` stands in for the helper with made-up chats:
+
+    WANSUI_HELPER=$PWD/tests/fake_helper.py XDG_DATA_HOME=/tmp/wansui blood run
+
+| | |
+|---|---|
+| `model` `wire` | chats and messages; the helper's JSON lines |
+| `app` `keys` `draft` | the state and what changes it. They only ask for outside work. |
+| `talk` `view` `pictures` `qr` | drawing |
+| `phone` `table` | pinned and archived chats, read from a copy of the helper's database |
+| `link` `desktop` `main` | the helper process, the desktop, the loop |
+
+`helper/` is `helpers/whatsapp` of underchat at commit `d5886da` (2026-12-24), under the MIT licence in
+`helper/LICENSE`.

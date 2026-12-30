@@ -1,0 +1,95 @@
+/// Reads whole tables out of the bytes of an SQLite file (https://sqlite.org/fileformat2.html).
+/// Only that: no queries, no indexes, no writing. The `bsqlite` package does it all, but would take
+/// the build from seconds to minutes for the two small tables needed here.
+namespace wansui
+
+priv fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v * 256 + if i < b.len() { b[i].to_u64() } else { 0 } }
+    v
+}
+
+/// The number at `at`, moving past it: seven bits a byte, and all eight of a ninth.
+priv fn varint(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..9u64 {
+        if at >= b.len() { return 0 }
+        let x = b[at].to_u64()
+        at += 1
+        if i == 8 { return (v << 8) | x }
+        v = (v << 7) | (x & 127)
+        if x < 128 { return v }
+    }
+    v
+}
+
+/// The columns of a record as text, as far as they are in `b`; a large one goes on in other pages.
+priv fn record(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let head = varint(b, mut at)
+    let data = head
+    while at < head && at < b.len() {
+        let kind = varint(b, mut at)
+        let size = match kind { 0 | 8 | 9 => 0u64, 1 | 2 | 3 | 4 => kind, 5 => 6, 6 | 7 => 8, _ => if kind < 12 { 0 } else { (kind - 12) / 2 } }
+        if size > b.len() || data > b.len() - size { return out }
+        out.push(match kind {
+            0 => "", 8 => "0", 9 => "1", 1 | 2 | 3 | 4 | 5 | 6 => "${be(b, data, size)}"
+            _ => if kind >= 13 && kind % 2 == 1 { std.text.from_utf8_lossy(b[data..data + size]) } else { "" }
+        })
+        data += size
+    }
+    out
+}
+
+/// Every row of the table whose tree starts at page `root`.
+priv fn rows_at(b: [u8], page: u64, root: u64) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    let count = b.len() / page
+    let usable = page - b[20].to_u64()
+    let todo: Vec<u64> = [root]
+    let visited: u64 = 0
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        visited += 1
+        if n == 0 || n > count || visited > count { return .None }
+        let p = b[(n - 1) * page..n * page]
+        // The file's own header is at the start of the first page.
+        let h: u64 = if n == 1 { 100 } else { 0 }
+        let cells = be(p, h + 3, 2)
+        if cells > page / 2 { return .None }
+        if p[h] == 5 {
+            // The last child is the newest rows; the order does not matter here.
+            todo.push(be(p, h + 8, 4))
+            for i in 0..cells { todo.push(be(p, be(p, h + 12 + i * 2, 2), 4)) }
+        } else if p[h] == 13 {
+            for i in 0..cells {
+                let at = be(p, h + 8 + i * 2, 2)
+                let size = varint(p, mut at)
+                let _ = varint(p, mut at)
+                let least = (usable - 12) * 32 / 255 - 23
+                let here = size
+                if size > usable - 35 {
+                    let k = least + (size - least) % (usable - 4)
+                    here = if k <= usable - 35 { k } else { least }
+                }
+                if at + here > page { return .None }
+                out.push(record(p[at..at + here]))
+            }
+        } else { return .None }
+    }
+    .Some(out)
+}
+
+/// The rows of a table, each value as text. `.None` when the file or the table is not there.
+pub fn read_table(b: [u8], name: str) -> Option<Vec<Vec<str>>> {
+    if b.len() < 512 || std.text.from_utf8_lossy(b[0..15]) != "SQLite format 3" { return .None }
+    let size = be(b, 16, 2)
+    let page = if size == 1 { 65536 } else { size }
+    if page < 512 || b.len() < page { return .None }
+    // type, name, tbl_name, rootpage
+    for r in rows_at(b, page, 1) ?? return .None {
+        if r.len() > 3 && r[0] == "table" && r[1] == name { return rows_at(b, page, std.num.parse_u64(r[3]) ?? 0) }
+    }
+    .None
+}

@@ -1,0 +1,634 @@
+/// The app's state, and what the helper's events do to it. It asks for outside work with `out`
+/// (lines for the helper) and `jobs`, and never does any itself.
+namespace wansui
+
+@derive(Copy, Eq)
+pub enum Focus { List, Chat, Input }
+
+pub enum Screen {
+    Starting
+    /// The way to link that is picked: 0 QR, 1 phone number.
+    Methods(u64)
+    Phone
+    /// Waiting for WhatsApp after a way was picked.
+    Linking
+    Qr(str)
+    Code(str)
+    Main
+}
+
+/// Something over the chat that takes the keys.
+pub enum Over {
+    None
+    Help
+    React(u64)
+    Delete(str)
+    Logout
+    Links(Vec<str>)
+    /// A message's picture, over the whole screen.
+    Picture(str)
+}
+
+pub enum Job {
+    Copy(str)
+    /// Opens a link or file in the desktop's own program.
+    Open(str)
+    /// Plays a sound here; stops the one that plays.
+    Sound(str)
+    StopSound
+    Video(str, bool)
+    Notify(str, str)
+    /// Sends the picture in the clipboard, or puts its text in.
+    Paste
+    SaveSettings
+}
+
+@derive(Copy, Eq)
+pub enum NotifyHow { Text, Name, Off }
+
+/// What the list covers up, for when others can see the screen.
+@derive(Copy, Eq)
+pub enum Blur { Off, Messages, All }
+
+/// What a message did once its file is here.
+pub enum Then { Show, Play(str), Open }
+
+pub struct Waiting { pub file: str, pub then: Then, pub kind: str }
+
+pub struct Doing { pub chat: str, pub who: str, pub action: str, pub until: u64 }
+pub struct Seen { pub user: str, pub state: str, pub was: When }
+
+/// A text on its way out.
+pub struct Outgoing {
+    pub id: str
+    pub chat: str
+    /// The message, or the caption of the file.
+    pub text: str
+    pub file: str = ""
+    pub reply_to: str = ""
+    /// The command, to give it again.
+    pub line: str
+    pub tries: u64 = 0
+    pub again: Option<u64> = .None
+}
+
+/// Said while a message waits for the helper's busy database; then how often it is tried, and how long after.
+priv const BUSY: str = "WhatsApp is still loading your chats; trying to send again…"
+priv const TRIES: u64 = 8
+priv const TRY_AFTER: u64 = 4000
+
+/// Whether this says that the helper could not read its database, before anything was sent.
+/// Any other failure may come after the message went out, and trying again could send it twice.
+priv fn is_busy(why: str) -> bool { why.contains("failed to prefetch sessions") && why.contains("SQLITE_BUSY") }
+
+@derive(Copy, Eq)
+pub enum RowKind { Chat, Found, Archive }
+
+@derive(Copy)
+pub struct Row { pub kind: RowKind, pub at: u64, pub section: Section }
+
+@derive(Copy, Eq)
+pub enum Section { Archive, Archived, Pinned, Chats, Channels, People, Groups, Messages, Files }
+
+/// Looking for words in the open chat.
+pub struct Find { pub text: Draft = Draft {}, pub typing: bool = true, pub looking: u64 = 0 }
+
+/// Going to a message that is further back than what is loaded.
+pub struct Jump { pub chat: str, pub message: str, pub loads: u64 = 0 }
+
+pub struct App {
+    pub screen: Screen = .Starting
+    pub over: Over = .None
+    pub focus: Focus = .List
+    pub quit: bool = false
+    pub me: str = ""
+    pub my_name: str = ""
+    pub online: bool = false
+    /// Whether the terminal window has the keyboard.
+    pub window: bool = true
+    pub chats: Vec<Chat> = []
+    /// The chat on the right.
+    pub open: str = ""
+    /// The picked row's key, so it stays picked when the list moves.
+    pub row: str = ""
+    pub list_top: u64 = 0
+    pub search: Draft = Draft {}
+    pub searching: bool = false
+    pub found: Vec<Found> = []
+    pub found_note: str = ""
+    pub find_id: str = ""
+    pub ask_at: Option<u64> = .None
+    pub load_at: Option<u64> = .None
+    pub draft: Draft = Draft {}
+    pub phone: Draft = Draft {}
+    /// Set while the input line takes the path of a file to send.
+    pub path: Option<Draft> = .None
+    pub attached: str = ""
+    pub reply_to: str = ""
+    pub editing: str = ""
+    pub mentions: Vec<Person> = []
+    pub suggested: Vec<Person> = []
+    pub suggest_at: u64 = 0
+    pub suggest_for: str = ""
+    /// The picked message, "" for none.
+    pub picked: str = ""
+    /// Lines from the bottom.
+    pub scroll: u64 = 0
+    pub tail: str = ""
+    /// How far up there is to scroll, and the lines in view: as last drawn.
+    pub most_scroll: u64 = 0
+    pub page: u64 = 10
+    pub find: Option<Find> = .None
+    pub jump: Option<Jump> = .None
+    pub outgoing: Vec<Outgoing> = []
+    pub context: Vec<Message> = []
+    pub asked: Set<str> = []
+    /// Profile pictures that are on disk, by file id.
+    pub faces: Map<str, str> = []
+    pub waiting: Vec<Waiting> = []
+    pub playing: str = ""
+    pub doing: Vec<Doing> = []
+    pub seen: Vec<Seen> = []
+    pub note: str = ""
+    pub note_until: u64 = 0
+    pub notify: NotifyHow = .Text
+    pub blur: Blur = .Off
+    /// 0 list, chat and info; 1 chat and info; 2 the chat alone.
+    pub layout: u64 = 0
+    pub now: u64 = 0
+    pub today: i64 = 0
+    pub next_id: u64 = 1
+    pub out: Vec<str> = []
+    pub jobs: Vec<Job> = []
+    pub zones: Vec<Zone> = []
+    pub help_top: u64 = 0
+    /// What the phone pinned and archived; nothing until it is known.
+    pub marks: Option<Marks> = .None
+    /// Whether the list shows the archived chats.
+    pub in_archive: bool = false
+    pub album: Album = Album {}
+}
+
+pub fn App.say(mut a: App, s: str) { a.note = s.clone(); a.note_until = a.now + 8000 }
+pub fn App.tell(mut a: App, move c: Command) { a.out.push(c.line()) }
+pub fn App.new_id(mut a: App, what: str) -> str { let n = a.next_id; a.next_id += 1; "$what$n" }
+
+pub fn App.chat(a: App, id: str) -> Option<u64> { a.chats.find_index { c => c.id == id } }
+pub fn App.current(a: App) -> Option<u64> { if a.open.is_empty() { .None } else { a.chat(a.open) } }
+
+/// The chat with this id, made if it is not here yet.
+priv fn App.chat_or_new(mut a: App, id: str) -> u64 {
+    if a.chat(id) is .Some(i) { return i }
+    a.chats.push(Chat { id: id.clone(), title: id.clone() })
+    a.chats.len() - 1
+}
+
+// ---- events ----
+
+pub fn App.hear(mut a: App, move e: Event) {
+    match move e {
+        .NeedLogin => { a.online = false; a.screen = .Methods(0) }
+        .Qr(link) => a.screen = .Qr(link)
+        .PairingCode(code) => a.screen = .Code(code)
+        .Ready { name, id } => {
+            a.online = true
+            a.my_name = if name.is_empty() { "Me" } else { name }
+            a.me = id
+            a.screen = .Main
+        }
+        .LoggedOut => {
+            let (now, today, notify, blur, layout, window) = (a.now, a.today, a.notify, a.blur, a.layout, a.window)
+            a = App { screen: .Methods(0), now, today, notify, blur, layout, window }
+            a.say("logged out")
+        }
+        .Error { text, answers } => a.failed(text, answers)
+        .Chat(c) => a.hear_chat(move c)
+        .Message { m, answers, context, notify } => a.hear_message(move m, answers, context, notify)
+        .HistoryDone { chat, answers } => a.history_done(chat, answers)
+        .File { file, path } => a.file_here(file, path)
+        .Info { chat, text, members } => if a.chat(chat) is .Some(i) { a.chats[i].about = text; a.chats[i].members = members }
+        .Deleted { chat, ids } => {
+            let i = a.chat(chat) ?? return
+            a.chats[i].messages.retain { m => !ids.contains(m.id) }
+            if ids.contains(a.picked) { a.picked = "" }
+        }
+        .Reactions { chat, message, reactions } => {
+            let i = a.chat(chat) ?? return
+            let k = a.chats[i].find(message) ?? return
+            a.chats[i].messages[k].reactions = reactions
+        }
+        .Status { chat, ids, status } => if a.chat(chat) is .Some(i) { for id in ids { a.chats[i].mark(id, status) } }
+        .Presence { user, state, was } => { a.seen.retain { s => s.user != user }; a.seen.push(Seen { user, state, was }) }
+        .Action { chat, who, action } => {
+            a.doing.retain { d => !(d.chat == chat && d.who == who) }
+            if !action.is_empty() { let until = a.now + 10_000; a.doing.push(Doing { chat, who, action, until }) }
+        }
+        .Members { chat, query, people } => if chat == a.open && query == a.suggest_for { a.suggested = people; a.suggest_at = 0 }
+        .Sent(id) => { a.outgoing.retain { o => o.id != id }; if a.note == BUSY { a.note = "" } }
+        .Found { found, answers } => if answers == a.find_id { a.found.push(found) }
+        .FindDone { answers, note } => if answers == a.find_id { a.found_note = note }
+        .Other => ()
+    }
+}
+
+/// The helper ended: what it was asked will not be answered, and it may name files differently.
+pub fn App.helper_gone(mut a: App) {
+    a.online = false
+    a.asked = []
+    a.waiting = []
+    a.faces = Map.new()
+    a.jump = .None
+    a.doing = []
+    for c in mut a.chats { if !c.part { c.history = .New } else if c.history == .Loading { c.history = .Loaded } }
+    while a.outgoing.len() > 0 { a.give_back(0) }
+    if a.current() is .Some(_) { a.load_at = .Some(a.now) }
+    match a.screen { .Main => (), _ => a.screen = .Starting }
+}
+
+/// A text that was not sent goes back to where it was written, before what is there now.
+priv fn App.give_back(mut a: App, i: u64) {
+    let Outgoing { id, chat, text, file, reply_to, .. } = a.outgoing[i].clone()
+    a.outgoing.retain { o => o.id != id }
+    if a.open == chat && a.editing.is_empty() {
+        if a.attached.is_empty() { a.attached = file }
+        if a.reply_to.is_empty() { a.reply_to = reply_to }
+    }
+    if text.is_empty() { return }
+    if a.open == chat { a.draft = Draft.of(if a.draft.is_blank() { text } else { "$text\n${a.draft.text}" }); return }
+    if a.chat(chat) is .Some(k) { let old = a.chats[k].draft.clone(); a.chats[k].draft = if old.is_empty() { text } else { "$text\n$old" } }
+}
+
+priv fn App.failed(mut a: App, text: str, answers: str) {
+    if a.outgoing.find_index({ o => o.id == answers }) is .Some(i) {
+        if is_busy(text) && a.outgoing[i].tries < TRIES {
+            a.outgoing[i].tries += 1
+            a.outgoing[i].again = .Some(a.now + TRY_AFTER)
+            a.say(BUSY)
+            return
+        }
+        a.give_back(i)
+    }
+    // Before the first chat there is no status line of its own: linking shows the note.
+    if a.screen is .Linking { a.screen = .Methods(0) }
+    a.say(text)
+}
+
+priv fn App.hear_chat(mut a: App, move c: Chat) {
+    let i = a.chat_or_new(c.id)
+    let Chat { title, order, unread, photo, channel, last_from, last_text, last_mine, last_when, last_time, .. } = c
+    if !title.is_empty() { a.chats[i].title = title }
+    a.chats[i].order = order
+    a.chats[i].unread = unread
+    a.chats[i].photo = photo
+    a.chats[i].channel = channel
+    a.chats[i].last_from = last_from
+    a.chats[i].last_text = last_text
+    a.chats[i].last_mine = last_mine
+    a.chats[i].last_when = last_when
+    a.chats[i].last_time = last_time
+}
+
+/// Whether the user is looking at the newest messages of this chat.
+priv fn App.reads(a: App, chat: str) -> bool { a.window && a.open == chat && a.focus != .List && a.scroll == 0 && a.screen is .Main }
+
+priv fn App.hear_message(mut a: App, move m: Message, answers: str, context: bool, notify: str) {
+    if context { a.context.retain { x => x.id != m.id }; a.context.push(move m); return }
+    let i = a.chat_or_new(m.chat)
+    let chat = m.chat.clone()
+    a.doing.retain { d => !(d.chat == chat && d.who == m.from) }
+    if !notify.is_empty() && !a.is_archived(chat) && a.notify != .Off && !(a.window && a.open == chat && a.focus != .List) {
+        let words = if a.notify == .Name || notify == "name" { "new message" } else { m.line() }
+        let title = if a.chats[i].is_group() { "${m.from} · ${a.chats[i].title}" } else { m.from.clone() }
+        a.jobs.push(.Notify(title, words))
+    }
+    // New messages don't go under a part of the chat from long ago, and a chat never opened loads its own.
+    if answers.is_empty() && (a.chats[i].part || (a.chats[i].history == .New && a.chats[i].find(m.id) is .None)) { return }
+    a.chats[i].put(move m)
+}
+
+priv fn App.history_done(mut a: App, chat: str, answers: str) {
+    let i = a.chat(chat) ?? return
+    if answers.starts_with("part") {
+        // Nothing newer came: this is the end of the chat again.
+        if a.chats[i].history == .Loading && a.chats[i].messages.len() > 0 && a.chats[i].anchor == a.chats[i].messages[a.chats[i].messages.len() - 1].id { a.chats[i].part = false }
+        a.chats[i].history = .Loaded
+        a.chats[i].anchor = ""
+        return
+    }
+    if a.chats[i].history == .Loading {
+        let first = if a.chats[i].messages.len() > 0 { a.chats[i].messages[0].id.clone() } else { "" }
+        a.chats[i].history = if first == a.chats[i].anchor { .Complete } else { .Loaded }
+        a.chats[i].anchor = ""
+    } else if a.chats[i].history == .Complete { a.chats[i].history = .Loaded }
+    a.mark_new(i)
+    a.go_on_looking(i)
+}
+
+/// Where the new messages of a chat start, once they are loaded.
+priv fn App.mark_new(mut a: App, i: u64) {
+    let c: view Chat = a.chats[i]
+    if c.unread == 0 || !c.new_from.is_empty() { return }
+    let left = c.unread
+    let k = c.messages.len()
+    let from = ""
+    while k > 0 && left > 0 { k -= 1; if !c.messages[k].mine { left -= 1; from = c.messages[k].id.clone() } }
+    a.chats[i].new_from = from
+}
+
+pub fn App.file_here(mut a: App, file: str, path: str) {
+    for c in mut a.chats { for m in mut c.messages {
+        if m.media is .Some(md) {
+            if md.file != file && md.play != file { continue }
+            let new = md.clone()
+            if new.file == file { new.path = path.clone() }
+            if new.play == file { new.play_path = path.clone() }
+            m.media = .Some(new)
+        }
+    } }
+    if file.starts_with("p:") { a.faces.insert(file.clone(), path.clone()) }
+    let left: Vec<Waiting> = []
+    for w in std.mem.take(mut a.waiting) {
+        if w.file != file { left.push(w.clone()); continue }
+        match w.then {
+            .Show => ()
+            .Open => a.jobs.push(.Open(path.clone()))
+            .Play(id) => a.play_file(id, w.kind, path)
+        }
+    }
+    a.waiting = left
+}
+
+// ---- asking the helper ----
+
+/// Asks for a file once.
+pub fn App.want(mut a: App, file: str) {
+    if file.is_empty() || !a.online || a.asked.contains(file) { return }
+    a.asked.insert(file.clone())
+    a.tell(Command.new("download").with("file", file))
+}
+
+pub fn App.load_history(mut a: App, i: u64, older: bool) {
+    if !a.online || a.chats[i].history == .Loading || a.chats[i].part { return }
+    if older && a.chats[i].history == .Complete { return }
+    let first = if a.chats[i].messages.len() > 0 { a.chats[i].messages[0].id.clone() } else { "" }
+    let id = a.chats[i].id.clone()
+    let c = Command.new("history").with("chat", id).number("limit", 50)
+    if older { c = c.with("before", first) }
+    a.chats[i].history = .Loading
+    // Without a message to go before, whatever comes is more than there was.
+    a.chats[i].anchor = if older || first.is_empty() { first } else { "-" }
+    a.tell(move c)
+}
+
+/// More of a part of a chat from long ago, towards now.
+pub fn App.load_newer(mut a: App, i: u64) {
+    if !a.chats[i].part || a.chats[i].history == .Loading || a.chats[i].messages.is_empty() { return }
+    let last = a.chats[i].messages[a.chats[i].messages.len() - 1].id.clone()
+    let (id, chat) = (a.new_id("part"), a.chats[i].id.clone())
+    a.chats[i].history = .Loading
+    a.chats[i].anchor = last.clone()
+    a.tell(Command.new("history").with("chat", chat).with("after", last).number("limit", 50).with("id", id))
+}
+
+/// Back from a part of a chat to its newest messages.
+pub fn App.leave_part(mut a: App, i: u64) {
+    if !a.chats[i].part { return }
+    a.chats[i].part = false
+    a.chats[i].messages = []
+    a.chats[i].history = .New
+    a.picked = ""
+    a.scroll = 0
+    a.load_history(i, false)
+}
+
+/// Shows a chat on the right; its messages load when the picking rests on it.
+pub fn App.show(mut a: App, id: str) {
+    if a.open == id { return }
+    if a.current() is .Some(i) {
+        a.chats[i].draft = a.draft.text.clone()
+        a.chats[i].new_from = ""
+        // A long chat gives most of its messages back.
+        if a.chats[i].messages.len() > 300 && !a.chats[i].part {
+            let n = a.chats[i].messages.len()
+            a.chats[i].messages = a.chats[i].messages.slice(n - 200, n)
+            if a.chats[i].history == .Complete { a.chats[i].history = .Loaded }
+        }
+    }
+    a.open = id.clone()
+    a.draft = if a.current() is .Some(i) { Draft.of(a.chats[i].draft) } else { Draft {} }
+    a.picked = ""
+    a.scroll = 0
+    a.tail = ""
+    a.find = .None
+    a.jump = .None
+    a.reply_to = ""
+    a.editing = ""
+    a.attached = ""
+    a.path = .None
+    a.mentions = []
+    a.suggested = []
+    a.context = []
+    a.load_at = .Some(a.now + 150)
+}
+
+pub fn App.enter_chat(mut a: App, id: str) {
+    a.show(id)
+    a.focus = .Chat
+    a.load_open()
+}
+
+priv fn App.load_open(mut a: App) {
+    a.load_at = .None
+    let i = a.current() ?? return
+    if a.chats[i].history == .New { a.load_history(i, false) }
+    if a.chats[i].about.is_empty() && a.chats[i].members == 0 && a.online { let id = a.chats[i].id.clone(); a.tell(Command.new("info").with("chat", id)) }
+}
+
+/// Tells the network what was read, when it is on the screen.
+priv fn App.mark_read(mut a: App) {
+    let i = a.current() ?? return
+    if a.chats[i].unread == 0 || !a.reads(a.open) || a.chats[i].part || a.chats[i].history == .Loading { return }
+    let k = a.chats[i].messages.len()
+    while k > 0 {
+        k -= 1
+        if a.chats[i].messages[k].mine { continue }
+        let (chat, id) = (a.chats[i].id.clone(), a.chats[i].messages[k].id.clone())
+        a.chats[i].unread = 0
+        a.tell(Command.new("read").with("chat", chat).with("message", id))
+        return
+    }
+}
+
+/// Goes to a message: at once when it is loaded, else through the older ones.
+pub fn App.go_to(mut a: App, id: str) {
+    let i = a.current() ?? return
+    if a.chats[i].find(id) is .Some(_) { a.picked = id.clone(); a.jump = .None; return }
+    if a.chats[i].history == .Complete || a.chats[i].part { a.around(id); return }
+    a.say("looking for it in older messages…")
+    let chat = a.open.clone()
+    a.jump = .Some(Jump { chat, message: id.clone() })
+    a.load_history(i, true)
+}
+
+/// Shows the part of the open chat around a message.
+pub fn App.around(mut a: App, id: str) {
+    let i = a.current() ?? return
+    let (chat, ask) = (a.chats[i].id.clone(), a.new_id("part"))
+    a.load_at = .None
+    a.chats[i].messages = []
+    a.chats[i].part = true
+    a.chats[i].history = .Loading
+    a.chats[i].anchor = ""
+    a.picked = id.clone()
+    a.tell(Command.new("history").with("chat", chat).with("around", id).number("limit", 60).with("id", ask))
+}
+
+/// After older messages came: goes on to the message or words that were not here yet.
+priv fn App.go_on_looking(mut a: App, i: u64) {
+    if a.jump is .Some(j) {
+        if j.chat != a.chats[i].id { return }
+        let id = j.message.clone()
+        let loads = j.loads + 1
+        if a.chats[i].find(id) is .Some(_) { a.jump = .None; a.note = ""; if a.open == a.chats[i].id { a.picked = id } }
+        else if loads > 6 || a.chats[i].history == .Complete { a.jump = .None; a.note = ""; if a.open == a.chats[i].id { a.around(id) } }
+        else { let chat = j.chat.clone(); a.jump = .Some(Jump { chat, message: id, loads }); a.load_history(i, true) }
+        return
+    }
+    if a.find is .Some(f) { if f.looking > 0 && a.open == a.chats[i].id { a.find_next(true) } }
+}
+
+// ---- the list ----
+
+priv fn holds(s: str, words: str) -> bool { std.text.lower(s).contains(words) }
+
+/// The rows of the list, in order: the chats, or what the search finds.
+pub fn App.rows(a: App) -> Vec<Row> {
+    let words = std.text.lower(a.search.text.trim())
+    let out: Vec<Row> = []
+    let at: Vec<u64> = [i for i in 0..a.chats.len() if (if words.is_empty() { a.place_of(i) > 0 } else { holds(a.chats[i].title, words) })]
+    at.sort_by { x, y => a.place_of(y).cmp(a.place_of(x)) }
+    if words.is_empty() {
+        let away = [i for i in at if a.is_archived(a.chats[i].id)]
+        if a.in_archive { return [Row { kind: .Chat, at: i, section: .Archived } for i in away] }
+        // As on the phone: the archive, then what is pinned, then the rest.
+        if away.len() > 0 { out.push(Row { kind: .Archive, at: 0, section: .Archive }) }
+        at.retain { i => !a.is_archived(a.chats[i].id) }
+        for i in at { if a.is_pinned(a.chats[i].id) { out.push(Row { kind: .Chat, at: i, section: .Pinned }) } }
+        at.retain { i => !a.is_pinned(a.chats[i].id) }
+    }
+    for i in at { if !a.chats[i].channel { out.push(Row { kind: .Chat, at: i, section: .Chats }) } }
+    for i in at { if a.chats[i].channel { out.push(Row { kind: .Chat, at: i, section: .Channels }) } }
+    if words.is_empty() { return out }
+    for (kind, section) in [("person", Section.People), ("group", Section.Groups), ("messages", Section.Messages), ("files", Section.Files)] {
+        for k in 0..a.found.len() {
+            if a.found[k].kind != kind { continue }
+            // Chats that are above already are not shown again.
+            if a.found[k].message.is_empty() { if a.chat(a.found[k].chat) is .Some(i) { if holds(a.chats[i].title, words) { continue } } }
+            out.push(Row { kind: .Found, at: k, section })
+        }
+    }
+    out
+}
+
+pub fn App.row_key(a: App, r: Row) -> str {
+    match r.kind { .Chat => a.chats[r.at].id.clone(), .Archive => "archive", .Found => "found ${a.found[r.at].chat} ${a.found[r.at].message}" }
+}
+
+/// The picked row's place; the first chat's when it is gone.
+pub fn App.row_at(a: App, rows: Vec<Row>) -> u64 { rows.find_index({ r => a.row_key(r) == a.row }) ?? rows.find_index({ r => r.kind != .Archive }) ?? 0 }
+
+pub fn App.is_archived(a: App, id: str) -> bool { if a.marks is .Some(m) { m.archived.contains(id) } else { false } }
+pub fn App.is_pinned(a: App, id: str) -> bool { if a.marks is .Some(m) { m.pinned.contains(id) } else { false } }
+
+/// A chat's place in the list, higher first; 0 is not in it. The helper gives 0 for a chat that was
+/// archived when it was linked, for good; its newest message places it once the phone's word is known.
+priv fn App.place_of(a: App, i: u64) -> i64 { if a.chats[i].order > 0 || a.marks is .None { a.chats[i].order } else { a.chats[i].last_time } }
+
+pub fn App.mark(mut a: App, move m: Marks) {
+    a.marks = .Some(m)
+    if a.in_archive && a.rows().is_empty() { a.leave_archive() }
+}
+
+pub fn App.enter_archive(mut a: App) { a.in_archive = true; a.row = ""; a.list_top = 0 }
+pub fn App.leave_archive(mut a: App) { a.in_archive = false; a.row = "archive"; a.list_top = 0 }
+
+pub fn App.pick(mut a: App, at: u64) {
+    let rows = a.rows()
+    if rows.is_empty() { return }
+    let r = rows[std.num.min(at, rows.len() - 1)]
+    a.row = a.row_key(r)
+    if r.kind == .Chat { let id = a.chats[r.at].id.clone(); a.show(id) }
+}
+
+pub fn App.open_row(mut a: App) {
+    let rows = a.rows()
+    if rows.is_empty() { return }
+    let r = rows[a.row_at(rows)]
+    a.row = a.row_key(r)
+    a.searching = false
+    if r.kind == .Archive { a.enter_archive(); return }
+    if r.kind == .Chat { let id = a.chats[r.at].id.clone(); a.enter_chat(id); return }
+    let f = a.found[r.at].clone()
+    let i = a.chat_or_new(f.chat)
+    if a.chats[i].title == f.chat && !f.title.is_empty() { a.chats[i].title = f.title.clone() }
+    if f.message.is_empty() { a.enter_chat(f.chat); return }
+    a.show(f.chat)
+    a.focus = .Chat
+    if a.chats[i].find(f.message) is .Some(_) { a.picked = f.message.clone(); a.load_at = .None } else { a.around(f.message) }
+}
+
+pub fn App.search_changed(mut a: App) {
+    a.found = []
+    a.found_note = ""
+    a.find_id = ""
+    a.list_top = 0
+    a.ask_at = if a.search.is_blank() { .None } else { .Some(a.now + 250) }
+    a.row = ""
+}
+
+pub fn App.ask_find(mut a: App, more: bool) {
+    if !a.online || a.search.is_blank() { return }
+    let id = if more && !a.find_id.is_empty() { a.find_id.clone() } else { a.new_id("find") }
+    a.find_id = id.clone()
+    a.ask_at = .None
+    let words = a.search.text.trim().clone()
+    let c = Command.new("find").with("id", id).with("query", words)
+    if more { c = c.flag("more", true) }
+    a.tell(move c)
+}
+
+// ---- time ----
+
+/// What is due by now. Returns whether the screen changed.
+pub fn App.tick(mut a: App, now: u64) -> bool {
+    a.now = now
+    let changed = false
+    if a.ask_at is .Some(t) { if now >= t { a.ask_find(false); changed = true } }
+    if a.load_at is .Some(t) { if now >= t && a.online { a.load_open(); changed = true } }
+    for k in 0..a.outgoing.len() {
+        let at = a.outgoing[k].again ?? continue
+        if now < at || !a.online { continue }
+        a.outgoing[k].again = .None
+        let line = a.outgoing[k].line.clone()
+        a.out.push(line)
+    }
+    let n = a.doing.len()
+    a.doing.retain { d => d.until > now }
+    if a.doing.len() != n { changed = true }
+    if !a.note.is_empty() && now >= a.note_until { a.note = ""; changed = true }
+    a.mark_read()
+    changed
+}
+
+/// Milliseconds until something is due.
+pub fn App.due(a: App) -> Option<u64> {
+    let at: Vec<u64> = [d.until for d in a.doing]
+    if a.ask_at is .Some(t) { at.push(t) }
+    if a.online { for o in a.outgoing { if o.again is .Some(t) { at.push(t) } } }
+    if a.load_at is .Some(t) { if a.online { at.push(t) } }
+    if !a.note.is_empty() { at.push(a.note_until) }
+    if at.is_empty() { return .None }
+    let first = std.u64.MAX
+    for t in at { first = std.num.min(first, t) }
+    .Some(less(first, a.now))
+}

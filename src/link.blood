@@ -1,0 +1,156 @@
+/// The helper that speaks WhatsApp's protocol: a child process with one end of a socket pair as its
+/// standard input and output, a JSON object on each line.
+namespace wansui
+
+/// A line longer than this is no event.
+priv const LONGEST: u64 = 32_000_000
+priv const WAITS: [u64; 4] = [1000, 5000, 20_000, 60_000]
+
+priv linear struct Conn {
+    fd: std.os.Fd
+    child: std.sys.IoChild
+}
+
+pub linear struct Link {
+    priv helper: str
+    priv dir: str
+    priv log: str
+    priv ep: i32
+    priv conns: Vec<Conn>
+    /// Keeps a low descriptor number free for the helper's end: the shell can't name one above 9.
+    priv held: Vec<std.os.Fd>
+    priv got: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv send: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tries: u64 = 0
+    /// When to start it again, in milliseconds.
+    pub again: Option<u64> = .Some(0)
+}
+
+/// Make it before the terminal is opened, which takes the low descriptor numbers.
+pub fn Link.new(helper: str, dir: str, log: str, ep: i32) -> Link needs { std.os.Libc } {
+    let l = Link { helper: helper.clone(), dir: dir.clone(), log: log.clone(), ep, conns: Vec.new_linear<Conn>(), held: Vec.new_linear<std.os.Fd>() }
+    l.hold()
+    l
+}
+
+pub fn Link.is_up(l: Link) -> bool { l.conns.len_linear() > 0 }
+/// Whether there is more to write than the socket took.
+pub fn Link.is_full(l: Link) -> bool { l.send.len() > 0 }
+
+/// Starts the helper when it is time to. Returns whether it tried.
+pub fn Link.start(mut l: Link, now: u64) -> bool needs { std.os.Libc, std.os.EpollSys, std.sys.Process } {
+    let at = l.again ?? return false
+    if now < at { return false }
+    l.again = .None
+    if !l.open() { l.retry(now) }
+    true
+}
+
+priv fn Link.retry(mut l: Link, now: u64) {
+    l.again = .Some(now + WAITS[std.num.min(l.tries, WAITS.len() - 1)])
+    l.tries += 1
+}
+
+priv fn Link.open(mut l: Link) -> bool needs { std.os.Libc, std.os.EpollSys, std.sys.Process } {
+    let (ours, theirs) = std.os.unix_pair_nonblocking() ?? return false
+    // The helper gets its end blocking.
+    if (try l.held.pop_linear()) is .Ok(fd) { let _ = try std.os.close(move fd) }
+    let n = low_copy(theirs.borrow().raw_fd(), true)
+    let _ = try std.os.close(move theirs)
+    let up = false
+    if n >= 0 && n < 10 {
+        let _ = try std.os.Libc.fcntl(n, std.os.F_SETFL, 0)
+        let cmd = std.sys.command("sh")
+        for a in ["-c", "exec \"$0\" \"$1\" <&$n >&$n $n>&-", l.helper.clone(), l.dir.clone()] { std.sys.arg(mut cmd, a) }
+        let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: l.log.clone(), append: true }, own_group: false, reset_sigpipe: true }
+        match try std.sys.spawn_io(cmd, how) {
+            .Ok(child) => {
+                let _ = try std.os.EpollSys.epoll_ctl(l.ep, std.os.EPOLL_CTL_ADD, ours.borrow().raw_fd(), std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, 0))
+                l.conns.push_linear(Conn { fd: move ours, child: move child })
+                up = true
+            }
+            .Err(_) => { let _ = try std.os.close(move ours) }
+        }
+    } else { let _ = try std.os.close(move ours) }
+    if n >= 0 { let _ = try std.os.close(std.os.from_raw(n)) }
+    l.hold()
+    l.got = std.bytes.Bytes.new()
+    l.send = std.bytes.Bytes.new()
+    up
+}
+
+/// Sends lines; what the socket does not take now goes later.
+pub fn Link.write(mut l: Link, lines: Vec<str>) needs { std.os.Libc } {
+    if !l.is_up() { return }
+    for s in lines { l.send.push_str(s); if !s.ends_with("\n") { l.send.push_byte('\n') } }
+    let at: u64 = 0
+    while at < l.send.len() {
+        let n = std.os.send(l.conns[0].fd, l.send.view_of()[at..]) ?? 0
+        if n == 0 { break }
+        at += n
+    }
+    if at == 0 { return }
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(l.send.view_of()[at..])
+    l.send = left
+}
+
+/// The whole lines that came. When the helper has ended, `.None`, and it will be started again.
+pub fn Link.read(mut l: Link, now: u64, mut buf: Vec<u8>) -> Option<Vec<Vec<u8>>> needs { std.os.Libc, std.os.EpollSys, std.sys.Process } {
+    let out: Vec<Vec<u8>> = []
+    if !l.is_up() { return .Some(out) }
+    let ended = false
+    // A long sync must not keep the keys waiting.
+    for _ in 0..16 {
+        match try std.os.recv(l.conns[0].fd, mut buf) {
+            .Ok(n) => { if n == 0 { ended = true; break }; l.got.push_bytes(buf.view_of()[..n]) }
+            .Err(e) => { ended = e.code != std.os.EAGAIN; break }
+        }
+    }
+    let from: u64 = 0
+    {
+        let b = l.got.view_of()
+        for i in 0..b.len() { if b[i] == '\n' { if i > from { out.push(b[from..i].to_vec()) }; from = i + 1 } }
+    }
+    if from > 0 {
+        let left = std.bytes.Bytes.new()
+        left.push_bytes(l.got.view_of()[from..])
+        l.got = left
+        l.tries = 0
+    }
+    if l.got.len() > LONGEST { ended = true }
+    if !ended || out.len() > 0 { return .Some(out) }
+    l.drop_conn()
+    l.retry(now)
+    .None
+}
+
+priv fn Link.drop_conn(mut l: Link) needs { std.os.Libc, std.os.EpollSys, std.sys.Process } {
+    if (try l.conns.pop_linear()) is .Ok(c) {
+        let Conn { fd, child } = c
+        let _ = try std.os.EpollSys.epoll_ctl(l.ep, std.os.EPOLL_CTL_DEL, fd.borrow().raw_fd(), std.os.ep_entry_for(std.os.host_cpu(), 0, 0))
+        // The helper ends when its input does; one that hangs is made to.
+        let _ = try std.os.close(move fd)
+        let _ = try child.wait_within(3_000_000_000)
+        child.abort()
+    }
+}
+
+/// A copy of `fd` on the lowest free number, closed in children unless `shared`.
+priv fn low_copy(fd: i32, shared: bool) -> i32 needs { std.os.Libc } { std.os.Libc.fcntl(fd, if shared { 0 } else { 1030 }, 3) ?? -1 }
+
+priv fn Link.hold(mut l: Link) needs { std.os.Libc } {
+    let n = low_copy(l.ep, false)
+    if n >= 0 { l.held.push_linear(std.os.from_raw(n)) }
+}
+
+/// Asks the helper to end, and waits a little for it.
+pub fn Link.close(move l: Link) needs { std.os.Libc, std.os.EpollSys, std.sys.Process } {
+    l.write(["{\"cmd\":\"quit\"}"])
+    l.drop_conn()
+    let Link { conns, held, .. } = l
+    held.drain_with({ move fd => { let _ = try std.os.close(move fd) } })
+    conns.drain_with({ move c => { let Conn { fd, child } = c
+        let _ = try std.os.close(move fd)
+        child.abort() } })
+}

@@ -1,0 +1,34 @@
+namespace wansui
+
+/// Eight by eight pixels, red over blue.
+priv const FLAG: str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAF0lEQVR4nGP4z8CAFWEXJU+CqoZhlwAA6TA/wcv07EsAAAAASUVORK5CYII="
+
+test "without real pixels a picture is half blocks in its own colours" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/flag.png", std.enc.base64_decode_vec(std.bytes.of_str(FLAG), .Standard)?)?
+        let b = Album { cell_w: 1, cell_h: 2 }
+        assert b.find("/flag.png") is .None
+        assert b.load()
+        let i = b.find("/flag.png") ?? 9
+        assert i == 0
+        let g = provide { std.sys.SystemEnv } { terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 20, 10) }
+        b.draw(mut g.grid, i, .Talk, 0, 0, 8, 4, 0, 4)
+        assert terminal.cell_text(g.grid, 0, 0) == "▀"
+        assert terminal.cell_text(g.grid, 7, 3) == "▀"
+        assert b.shots.is_empty()
+        let f: view Fitted = b.pictures[0].fitted[0]
+        assert f.pixel(0, 0) == .Some(0xFF0000)
+        assert f.pixel(0, 7) == .Some(0x0000FF)
+    }
+}
+
+test "a file that is no picture is asked for once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/no.png", std.bytes.of_str("not a picture"))?
+        let b = Album {}
+        let _ = b.find("/no.png")
+        assert b.load()
+        assert b.find("/no.png") is .None
+        assert !b.load()
+    }
+}

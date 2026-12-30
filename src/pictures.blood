@@ -1,0 +1,255 @@
+/// Pictures. Terminals that can show real pixels get cells that stand for them (kitty's Unicode
+/// placeholders), so they scroll and are covered like text. Others get half blocks.
+namespace wansui
+
+/// The longest side kept in memory, and all pixels kept together.
+priv const KEPT_SIDE: u64 = 1200
+priv const KEPT_BYTES: u64 = 64_000_000
+priv const IMAGE_BASE: u64 = 0x500000
+/// The most cells a placeholder can count to.
+priv const MOST_CELLS: u64 = 297
+priv const CHUNK: u64 = 4096
+
+/// A picture scaled to so many half cells, for terminals that show only text.
+pub struct Fitted { w: u64, h: u64, pixels: Vec<u8> }
+
+pub struct Picture {
+    pub path: str
+    pub id: u64
+    pub kept: image.Image
+    pub used: u64 = 0
+    pub fitted: Vec<Fitted> = []
+}
+
+/// Where a picture is used: each use can have its own size at the same time.
+@derive(Copy, Eq)
+pub enum Slot { Talk, Face, Big }
+
+priv fn Slot.number(s: Slot) -> u64 { match s { .Talk => 0, .Face => 1, .Big => 2 } }
+
+@derive(Copy, Eq)
+pub struct Shot { pub id: u64, pub slot: Slot, pub cols: u64, pub rows: u64 }
+
+pub struct Album {
+    pub pictures: Vec<Picture> = []
+    /// Files to read before the next drawing, and those that are no pictures.
+    pub wanted: Vec<str> = []
+    pub broken: Set<str> = []
+    pub shots: Vec<Shot> = []
+    /// Whether the terminal shows real pixels, and its cell size in them.
+    pub graphics: bool = false
+    pub cell_w: u64 = 10
+    pub cell_h: u64 = 20
+    priv marks: Vec<str> = []
+    priv next_id: u64 = 1
+    priv drawings: u64 = 0
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() * 256 + b[at + 1].to_u64() } }
+priv fn le16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at + 1].to_u64() * 256 + b[at].to_u64() } }
+
+/// How a camera held the picture, from 1 (upright) to 8, as the EXIF part of a JPEG says.
+priv fn jpeg_turn(b: [u8]) -> u64 {
+    if be16(b, 0) != 0xFFD8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xDA {
+        if b[at + 1] == 0xE1 && be16(b, at + 4) == 0x4578 && be16(b, at + 6) == 0x6966 {
+            let base = at + 10
+            let little = be16(b, base) == 0x4949
+            let ifd = base + if little { le16(b, base + 4) + le16(b, base + 6) * 65536 } else { be16(b, base + 4) * 65536 + be16(b, base + 6) }
+            for i in 0..(if little { le16(b, ifd) } else { be16(b, ifd) }) {
+                let e = ifd + 2 + i * 12
+                if (if little { le16(b, e) } else { be16(b, e) }) != 0x112 { continue }
+                let v = if little { le16(b, e + 8) } else { be16(b, e + 8) }
+                return if v >= 1 && v <= 8 { v } else { 1 }
+            }
+        }
+        at += 2 + std.num.max(be16(b, at + 2), 2)
+    }
+    1
+}
+
+priv fn upright(move p: image.Image, how: u64) -> image.Image {
+    if how <= 1 { return p }
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let (cols, rows) = if how >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(cols * rows * 4)
+    for y in 0..rows { for x in 0..cols {
+        let (sx, sy) = match how {
+            2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x)
+            6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), _ => (w - 1 - y, x)
+        }
+        let from = (sy * w + sx) * 4
+        out.push_bytes(p.pixels.view_of()[from..from + 4])
+    } }
+    image.Image { w: cols.to_u32(), h: rows.to_u32(), pixels: move out }
+}
+
+/// `w` by `h` made to fit in `most_w` by `most_h` without changing its shape or enlarging it.
+pub fn fit_in(w: u64, h: u64, most_w: u64, most_h: u64) -> (u64, u64) {
+    if w <= most_w && h <= most_h { return (std.num.max(w, 1), std.num.max(h, 1)) }
+    if w * most_h > h * most_w { (std.num.max(most_w, 1), std.num.max(h * most_w / w, 1)) } else { (std.num.max(w * most_h / h, 1), std.num.max(most_h, 1)) }
+}
+
+priv fn read_picture(bytes: [u8]) -> Option<image.Image> {
+    let all = image.decode(bytes, image.Caps.default()) ?? return .None
+    let (w, h) = fit_in(all.w.to_u64(), all.h.to_u64(), KEPT_SIDE, KEPT_SIDE)
+    let how = jpeg_turn(bytes)
+    let kept = if w == all.w.to_u64() && h == all.h.to_u64() { move all } else { image.resize(all, w.to_u32(), h.to_u32()) ?? return .None }
+    .Some(upright(move kept, how))
+}
+
+/// Reads one wanted file. Returns whether there was one.
+pub fn Album.load(mut b: Album) -> bool needs { std.sys.Fs } {
+    if b.wanted.is_empty() { return false }
+    let path = b.wanted.pop() ?? return false
+    let bytes = std.sys.Fs.read(path) ?? []
+    if read_picture(bytes) is .Some(kept) {
+        let id = b.next_id
+        b.next_id += 1
+        let used = b.drawings
+        b.pictures.push(Picture { path, id, kept, used })
+        b.shrink()
+    } else { b.broken.insert(path) }
+    true
+}
+
+/// Lets go of the pictures that were not drawn for longest.
+priv fn Album.shrink(mut b: Album) {
+    loop {
+        let (sum, oldest) = (0u64, 0u64)
+        for i in 0..b.pictures.len() {
+            sum += b.pictures[i].kept.pixels.len()
+            if b.pictures[i].used < b.pictures[oldest].used { oldest = i }
+        }
+        if sum <= KEPT_BYTES || b.pictures[oldest].used + 2 > b.drawings { return }
+        let _ = try b.pictures.remove(oldest)
+    }
+}
+
+pub fn Album.start(mut b: Album) { b.shots = []; b.wanted = []; b.drawings += 1 }
+
+/// The picture in this file, when it has been read; else it will be.
+pub fn Album.find(mut b: Album, path: str) -> Option<u64> {
+    if path.is_empty() || b.broken.contains(path) { return .None }
+    if b.pictures.find_index({ p => p.path == path }) is .Some(i) { let now = b.drawings; b.pictures[i].used = now; return .Some(i) }
+    if !b.wanted.contains(path) { b.wanted.push(path.clone()) }
+    .None
+}
+
+/// The cells a picture of `w` by `h` pixels takes in at most `cols` by `rows`.
+pub fn Album.cells(b: Album, w: u64, h: u64, cols: u64, rows: u64) -> (u64, u64) {
+    let (pw, ph) = fit_in(std.num.max(w, 1), std.num.max(h, 1), std.num.min(cols, MOST_CELLS) * b.cell_w, std.num.min(rows, MOST_CELLS) * b.cell_h)
+    ((pw + b.cell_w - 1) / b.cell_w, (ph + b.cell_h - 1) / b.cell_h)
+}
+
+priv fn image_id(id: u64, slot: u64) -> u64 { IMAGE_BASE + id * 3 + slot }
+
+/// Draws rows `from..to` of picture `i`, which is `cols` by `rows` cells in all, with its first shown row at `y`.
+pub fn Album.draw(mut b: Album, mut g: terminal.Grid, i: u64, slot: Slot, x: u64, y: u64, cols: u64, rows: u64, from: u64, to: u64) {
+    if cols == 0 || rows == 0 { return }
+    if b.graphics {
+        let id = b.pictures[i].id
+        let shot = Shot { id, slot, cols, rows }
+        if !b.shots.contains(shot) { b.shots.push(shot) }
+        if b.marks.is_empty() {
+            let c: u32 = 0x305
+            while c <= 0x1D244 { if ui.tokens.kitty_diacritic_index(c) is .Some(_) { b.marks.push(std.text.from_scalar(c)) }; c += 1 }
+        }
+        let st = terminal.style_fg(terminal.hex_color(image_id(id, slot.number()).to_u32()))
+        let one = std.text.from_scalar(ui.tokens.KITTY_PLACEHOLDER)
+        for r in from..to { for c in 0..cols { put(mut g, x + c, y + r - from, 1, "$one${b.marks[r]}${b.marks[c]}", st) } }
+        return
+    }
+    let k = b.pictures[i].fit(cols, rows * 2) ?? return
+    let f: view Fitted = b.pictures[i].fitted[k]
+    for r in from..to { for c in 0..cols {
+        let (up, down) = (f.pixel(c, r * 2), f.pixel(c, r * 2 + 1))
+        let (glyph, st) = match (up, down) {
+            (.Some(u), .Some(d)) => ("▀", terminal.style_fg_bg(terminal.hex_color(u), terminal.hex_color(d)))
+            (.Some(u), .None) => ("▀", terminal.style_fg(terminal.hex_color(u)))
+            (.None, .Some(d)) => ("▄", terminal.style_fg(terminal.hex_color(d)))
+            _ => (" ", terminal.default_style())
+        }
+        put(mut g, x + c, y + r - from, 1, glyph, st)
+    } }
+}
+
+/// A pixel's colour, or `None` where it is mostly clear.
+pub fn Fitted.pixel(f: Fitted, x: u64, y: u64) -> Option<u32> {
+    let i = (y * f.w + x) * 4
+    if f.pixels[i + 3] < 128 { return .None }
+    .Some((f.pixels[i].to_u32() << 16) | (f.pixels[i + 1].to_u32() << 8) | f.pixels[i + 2].to_u32())
+}
+
+/// The picture at `w` by `h` pixels; the last few sizes are kept.
+priv fn Picture.fit(mut p: Picture, w: u64, h: u64) -> Option<u64> {
+    if p.fitted.find_index({ f => f.w == w && f.h == h }) is .Some(i) { return .Some(i) }
+    let small = image.resize(p.kept, w.to_u32(), h.to_u32()) ?? return .None
+    if p.fitted.len() > 2 { let _ = try p.fitted.remove(0) }
+    let image.Image { pixels, .. } = small
+    p.fitted.push(Fitted { w, h, pixels: move pixels })
+    .Some(p.fitted.len() - 1)
+}
+
+/// The pictures the terminal holds.
+pub struct Gallery { priv sent: Vec<Shot> = [] }
+
+/// What to write so the terminal has every picture that was drawn, and none that was let go.
+/// Pixels go once; another size only needs a new placement.
+pub fn Gallery.sync(mut l: Gallery, b: Album) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let have = [p.id for p in b.pictures]
+    for s in l.sent { if !have.contains(s.id) { forget(mut out, s) } }
+    l.sent.retain { s => have.contains(s.id) }
+    for s in b.shots {
+        if l.sent.contains(s) { continue }
+        let id = image_id(s.id, s.slot.number())
+        if l.sent.find_index({ o => o.id == s.id && o.slot == s.slot }) is .Some(i) { l.sent[i] = s }
+        else {
+            for p in b.pictures { if p.id == s.id { transmit(mut out, id, p.kept) } }
+            l.sent.push(s)
+        }
+        out.push_str("\x1b_Ga=p,U=1,q=2,i=$id,p=1,c=${s.cols},r=${s.rows}\x1b\\")
+    }
+    out
+}
+
+/// What to write so the terminal frees all of it.
+pub fn Gallery.clear(mut l: Gallery) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for s in l.sent { forget(mut out, s) }
+    l.sent = []
+    out
+}
+
+priv fn forget(mut out: std.bytes.Bytes, s: Shot) { out.push_str("\x1b_Ga=d,d=I,q=2,i=${image_id(s.id, s.slot.number())}\x1b\\") }
+
+priv fn transmit(mut out: std.bytes.Bytes, id: u64, p: image.Image) {
+    let data = std.enc.base64_str(p.pixels.view_of(), .Standard)
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + CHUNK, data.len())
+        out.push_str("\x1b_G")
+        if at == 0 { out.push_str("a=t,q=2,i=$id,f=32,s=${p.w},v=${p.h},") }
+        out.push_str("m=${if end < data.len() { "1" } else { "0" }};")
+        out.push_str(data[at..end])
+        out.push_str("\x1b\\")
+        at = end
+    }
+}
+
+/// Whether the terminal can put pictures behind cells. Others know the protocol but not that part.
+/// `term` is $TERM: underterm is told by it, also over ssh, as the terminal package does not know it.
+pub fn shows_pictures(c: terminal.Caps, term: str) -> bool {
+    if !(c.color is .Truecolor) { return false }
+    if term.starts_with("underterm") { return !c.graphics_disabled && !c.in_screen && !(c.mux is .Tmux | .Screen | .Zellij) }
+    c.resolve_image_protocol() is .Kitty && c.kind is .Kitty | .Ghostty
+}
+
+/// Takes in a cell's size in pixels, or a usual one where the terminal does not say.
+pub fn Album.measure(mut b: Album, s: terminal.Winsize) {
+    let known = s.ws_xpixel > 0 && s.ws_ypixel > 0 && s.ws_col > 0 && s.ws_row > 0
+    b.cell_w = if known { std.num.max(s.ws_xpixel / s.ws_col, 1).to_u64() } else { 10 }
+    b.cell_h = if known { std.num.max(s.ws_ypixel / s.ws_row, 1).to_u64() } else { 20 }
+}

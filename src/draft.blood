@@ -1,0 +1,70 @@
+/// A text being written, and where the cursor is in it.
+namespace wansui
+
+pub struct Draft { pub text: str = "", pub at: u64 = 0 }
+
+pub fn Draft.of(s: str) -> Draft { Draft { text: s.clone(), at: s.len() } }
+pub fn Draft.is_blank(d: Draft) -> bool { d.text.trim().is_empty() }
+
+/// Puts text in at the cursor. Control characters other than a new line are left out.
+pub fn Draft.insert(mut d: Draft, s: str) {
+    let clean = ""
+    for c in s.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ").chars() {
+        let u: u32 = c
+        if u == '\n' || (u >= 32 && !(u >= 127 && u < 160)) { clean.push(std.text.from_scalar(u)) }
+    }
+    d.text = "${d.text[..d.at]}$clean${d.text[d.at..]}"
+    d.at += clean.len()
+}
+
+priv fn Draft.cut(mut d: Draft, from: u64, to: u64) {
+    d.text = "${d.text[..from]}${d.text[to..]}"
+    d.at = from
+}
+
+pub fn Draft.left(mut d: Draft) { if d.at > 0 { d.at = std.text.prev_grapheme(d.text, d.at) } }
+pub fn Draft.right(mut d: Draft) { if d.at < d.text.len() { d.at = std.text.next_grapheme(d.text, d.at) } }
+pub fn Draft.backspace(mut d: Draft) { if d.at > 0 { let (from, to) = (std.text.prev_grapheme(d.text, d.at), d.at); d.cut(from, to) } }
+pub fn Draft.delete(mut d: Draft) { if d.at < d.text.len() { let (from, to) = (d.at, std.text.next_grapheme(d.text, d.at)); d.cut(from, to) } }
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' }
+
+priv fn Draft.word_start(d: Draft) -> u64 {
+    let i = d.at
+    while i > 0 && is_gap(d.text.byte(i - 1)) { i -= 1 }
+    while i > 0 && !is_gap(d.text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+pub fn Draft.word_left(mut d: Draft) { d.at = d.word_start() }
+pub fn Draft.word_right(mut d: Draft) {
+    while d.at < d.text.len() && is_gap(d.text.byte(d.at)) { d.at += 1 }
+    while d.at < d.text.len() && !is_gap(d.text.byte(d.at)) { d.at += 1 }
+}
+pub fn Draft.delete_word(mut d: Draft) { let (from, to) = (d.word_start(), d.at); d.cut(from, to) }
+
+/// The start and end of the line the cursor is in.
+pub fn Draft.home(mut d: Draft) { while d.at > 0 && d.text.byte(d.at - 1) != '\n' { d.at -= 1 } }
+pub fn Draft.end(mut d: Draft) { while d.at < d.text.len() && d.text.byte(d.at) != '\n' { d.at += 1 } }
+
+/// The word after an @ the cursor is in, and where that @ is.
+pub fn Draft.mention(d: Draft) -> Option<(u64, str)> {
+    let i = d.at
+    while i > 0 {
+        i -= 1
+        let b = d.text.byte(i)
+        if is_gap(b) { return .None }
+        if b == '@' {
+            if i > 0 && !is_gap(d.text.byte(i - 1)) { return .None }
+            return .Some((i, d.text[i + 1..d.at].clone()))
+        }
+    }
+    .None
+}
+
+/// Puts `@name ` where the @ at `from` was being typed.
+pub fn Draft.put_mention(mut d: Draft, from: u64, name: str) {
+    let to = d.at
+    d.cut(from, to)
+    d.insert("@$name ")
+}

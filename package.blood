@@ -1,0 +1,15 @@
+/// wansui: WhatsApp in the terminal.
+/// `ffi` is empty: the terminal bindings live in their package, but `std.os.Libc` is an FFI layer.
+Package {
+    name: "wansui"
+    version: "0.1.0"
+    src: "src"
+    entry: "wansui.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Tty, .Clock]
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

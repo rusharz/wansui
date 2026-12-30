@@ -1,0 +1,300 @@
+/// The app against a scripted helper: events go in, commands come out.
+namespace wansui
+
+priv fn hear(mut a: App, lines: Vec<str>) needs { std.sys.Clock } { for l in lines { a.hear(read_event(std.bytes.of_str(l))) } }
+priv fn press(mut a: App, keys: str) needs { std.sys.Fs, std.sys.Env } { for c in keys.chars() { let u: u32 = c; a.key(if u == '\n' { terminal.KEY_ENTER } else { u }, 0) } }
+priv fn asked(mut a: App, what: str) -> bool { let all = std.mem.take(mut a.out); all.any { l => l.contains(what) } }
+
+priv fn started() -> App needs { std.sys.Clock } {
+    let a = App { now: 1000 }
+    hear(mut a, [
+        r#"{"ev":"auth","state":"ready","name":"Ana","id":"1@s.whatsapp.net"}"#
+        r#"{"ev":"chat","id":"b@s.whatsapp.net","title":"Budi","order":5,"unread":1}"#
+        r#"{"ev":"chat","id":"g@g.us","title":"Family","order":9,"unread":0}"#
+    ])
+    a
+}
+
+priv fn opened() -> App needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let a = started()
+    a.pick(1)
+    press(mut a, "\n")
+    hear(mut a, [
+        r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m1","from":"Budi","mine":false,"text":"hello","time":1700000000}"#
+        r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m2","from":"Ana","mine":true,"text":"mine https://a.example/x.","time":1700000100}"#
+        r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m3","from":"Budi","mine":false,"text":"last","time":1700000200}"#
+        r#"{"ev":"history_done","chat":"b@s.whatsapp.net"}"#
+    ])
+    a
+}
+
+test "chats are listed newest first and opening one asks for its messages" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = started()
+        let rows = a.rows()
+        assert rows.len() == 2
+        assert a.chats[rows[0].at].title == "Family"
+        a.pick(1)
+        press(mut a, "\n")
+        assert a.open == "b@s.whatsapp.net"
+        assert asked(mut a, "\"cmd\":\"history\"")
+    }
+}
+
+test "an open chat is read, but not while the window is away" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        a.window = false
+        let _ = a.tick(2000)
+        assert !asked(mut a, "\"cmd\":\"read\"")
+        a.window = true
+        let _ = a.tick(2001)
+        assert asked(mut a, "\"message\":\"m3\"")
+        assert a.chats[a.chat("b@s.whatsapp.net") ?? 9].unread == 0
+    }
+}
+
+test "a message is sent, and one that fails says so" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        let _ = asked(mut a, "")
+        press(mut a, "ihey you\n")
+        let sent = std.mem.take(mut a.out)
+        assert sent.len() == 1
+        assert sent[0].contains("\"text\":\"hey you\"")
+        assert a.draft.text == ""
+        assert a.outgoing.len() == 1
+        let id = a.outgoing[0].id.clone()
+        hear(mut a, ["{\"ev\":\"error\",\"for\":\"$id\",\"text\":\"no network\"}"])
+        assert a.outgoing.len() == 0
+        assert a.draft.text == "hey you"
+        assert a.note == "no network"
+    }
+}
+
+test "answering, changing and deleting name the right message" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        press(mut a, "krok\n")
+        assert asked(mut a, "\"reply_to\":\"m3\"")
+        a.focus = .Chat
+        a.picked = "m2"
+        press(mut a, "E!\n")
+        assert asked(mut a, "\"cmd\":\"edit\"")
+        a.focus = .Chat
+        a.picked = "m2"
+        press(mut a, "Dn")
+        assert !asked(mut a, "\"cmd\":\"delete\"")
+        press(mut a, "Dy")
+        assert asked(mut a, "\"cmd\":\"delete\"")
+        a.picked = "m1"
+        press(mut a, "E")
+        assert a.editing == ""
+    }
+}
+
+test "words are found in the chat and their link is opened" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        press(mut a, "/MINE\n")
+        assert a.picked == "m2"
+        press(mut a, "L")
+        assert a.jobs.len() == 1
+        if a.jobs[0] is .Open(u) { assert u == "https://a.example/x" } else { assert false }
+    }
+}
+
+test "history that brings nothing older ends there" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        let i = a.chat("b@s.whatsapp.net") ?? 9
+        a.load_history(i, true)
+        assert asked(mut a, "\"before\":\"m1\"")
+        hear(mut a, [r#"{"ev":"history_done","chat":"b@s.whatsapp.net"}"#])
+        assert a.chats[i].history == .Complete
+        // The phone may send older ones later.
+        hear(mut a, [r#"{"ev":"history_done","chat":"b@s.whatsapp.net"}"#])
+        assert a.chats[i].history == .Loaded
+    }
+}
+
+test "searching asks the helper once the typing rests" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = started()
+        press(mut a, "/fam")
+        assert a.rows().len() == 1
+        assert !asked(mut a, "\"cmd\":\"find\"")
+        let _ = a.tick(a.now + 300)
+        assert asked(mut a, "\"query\":\"fam\"")
+    }
+}
+
+test "notifications follow the setting and the window" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        a.jobs = []
+        let line = r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m9","from":"Budi","mine":false,"text":"psst","time":1700000300,"notify":"text"}"#
+        hear(mut a, [line.clone()])
+        assert a.jobs.len() == 0
+        a.window = false
+        a.notify = .Name
+        hear(mut a, [line.clone()])
+        if a.jobs[0] is .Notify(_, words) { assert words == "new message" } else { assert false }
+    }
+}
+
+test "pasted files lose their quotes and codes" {
+    provide { std.sys.SystemEnv } {
+        assert file_of("'/tmp/a b.png'\n") == "/tmp/a b.png"
+        assert file_of("file:///tmp/a%20b.png") == "/tmp/a b.png"
+        assert file_of("/tmp/a\\ b.png") == "/tmp/a b.png"
+    }
+}
+
+test "every screen draws at every size" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        let link = "2@abcdefgh"
+        for (cols, rows) in [(10u16, 4u16), (20, 8), (45, 20), (80, 24), (130, 40), (300, 90)] {
+            let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, cols, rows)
+            for over in 0..5u64 {
+                a.over = match over { 0 => .None, 1 => .Help, 2 => .React(1), 3 => .Delete("m1"), _ => .Logout }
+                for focus in 0..3u64 { a.focus = match focus { 0 => .List, 1 => .Chat, _ => .Input }; a.draw(mut u.grid) }
+            }
+            a.over = .None
+            for s in 0..5u64 {
+                a.screen = match s { 0 => .Methods(0), 1 => .Phone, 2 => .Qr(link.clone()), 3 => .Code("ABCD-EFGH"), _ => .Starting }
+                a.draw(mut u.grid)
+            }
+            a.screen = .Main
+            // Where a click lands is always on the screen.
+            for z in a.zones { assert z.rect.x + z.rect.w <= cols.to_u64() && z.rect.y + z.rect.h <= rows.to_u64() }
+        }
+    }
+}
+
+test "a picture is sent again while the helper's database is busy, and is not lost" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        a.attached = "/tmp/cat.png"
+        a.reply_to = "m3"
+        a.focus = .Input
+        a.out = []
+        press(mut a, "look\n")
+        let first = std.mem.take(mut a.out)
+        assert first.len() == 1
+        let id = a.outgoing[0].id.clone()
+        let busy = "{\"ev\":\"error\",\"for\":\"$id\",\"text\":\"not sent: failed to prefetch sessions: database is locked (5) (SQLITE_BUSY)\"}"
+        let sends: u64 = 0
+        for _ in 0..8 {
+            hear(mut a, [busy.clone()])
+            assert a.attached == ""
+            let _ = a.tick(a.now + 1000)
+            assert !asked(mut a, "send_file")
+            let _ = a.tick(a.now + 4000)
+            let again = std.mem.take(mut a.out)
+            if again.contains(first[0]) { sends += 1 }
+        }
+        assert sends == 8
+        hear(mut a, [busy.clone()])
+        assert a.outgoing.is_empty()
+        assert a.attached == "/tmp/cat.png"
+        assert a.draft.text == "look"
+        assert a.reply_to == "m3"
+    }
+}
+
+test "a failure that may have come after sending is not tried again" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        press(mut a, "ihey\n")
+        let id = a.outgoing[0].id.clone()
+        a.out = []
+        hear(mut a, ["{\"ev\":\"error\",\"for\":\"$id\",\"text\":\"not sent: timed out\"}"])
+        assert a.outgoing.is_empty()
+        let _ = a.tick(a.now + 9000)
+        assert !asked(mut a, "\"cmd\":\"send\"")
+        assert a.draft.text == "hey"
+    }
+}
+
+test "pinned chats come first and archived ones have their own list" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = started()
+        hear(mut a, [r#"{"ev":"chat","id":"o@g.us","title":"Office","order":0,"unread":1,"last":{"id":"x","from":"Joko","text":"hi","time":3,"mine":false}}"#])
+        assert a.rows().len() == 2
+        let m = Marks {}
+        m.pinned.insert("b@s.whatsapp.net")
+        m.archived.insert("o@g.us")
+        a.mark(move m)
+        let keys = [a.row_key(r) for r in a.rows()]
+        assert keys == (["archive", "b@s.whatsapp.net", "g@g.us"])
+        // Enter at the start opens a chat, not the archive.
+        assert a.row_at(a.rows()) == 1
+        a.row = "archive"
+        press(mut a, "\n")
+        assert a.in_archive
+        assert [a.row_key(r) for r in a.rows()] == (["o@g.us"])
+        // A search finds them too.
+        press(mut a, "h/off")
+        assert !a.in_archive
+        assert a.rows().len() == 1
+        a.search = Draft {}
+        a.searching = false
+        // Taken out of the archive on the phone, it is a chat like the others, though the helper still gives it no place.
+        a.mark(Marks {})
+        assert [a.row_key(r) for r in a.rows()] == (["g@g.us", "b@s.whatsapp.net", "o@g.us"])
+    }
+}
+
+test "an archived chat does not notify" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = started()
+        let m = Marks {}
+        m.archived.insert("g@g.us")
+        a.mark(move m)
+        a.jobs = []
+        hear(mut a, [r#"{"ev":"message","chat":"g@g.us","id":"m9","from":"Budi","mine":false,"text":"psst","time":1700000300,"notify":"text"}"#])
+        assert a.jobs.is_empty()
+    }
+}
+
+/// The text of the list's columns as drawn.
+priv fn list_text(mut a: App) -> str needs { std.sys.Env } {
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 120, 30)
+    a.draw(mut u.grid)
+    let out = ""
+    for y in 0..28u64 { for x in 0..34u64 { out.push(terminal.cell_text(u.grid, x, y)) } }
+    out
+}
+
+test "the blur covers the list but for the row the user is on, and is kept" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = started()
+        hear(mut a, [
+            r#"{"ev":"chat","id":"b@s.whatsapp.net","title":"Budi","order":5,"unread":0,"last":{"id":"1","from":"Budi","text":"secretplan","time":3,"mine":false}}"#
+            r#"{"ev":"chat","id":"g@g.us","title":"Family","order":9,"unread":0,"last":{"id":"2","from":"Ibu","text":"dinner","time":3,"mine":false}}"#
+        ])
+        a.row = "g@g.us"
+        assert list_text(mut a).contains("secretplan")
+        press(mut a, "b")
+        let s = list_text(mut a)
+        assert !s.contains("secretplan") && s.contains("Budi") && s.contains("dinner")
+        press(mut a, "b")
+        let s = list_text(mut a)
+        assert !s.contains("Budi") && s.contains("Family")
+        a.focus = .Chat
+        assert !list_text(mut a).contains("Family")
+        let b = App {}
+        b.read_settings(a.settings())
+        assert b.blur == .All
+        a.focus = .List
+        press(mut a, "b")
+        assert list_text(mut a).contains("secretplan")
+    }
+}
+
+test "blurred text keeps its width" {
+    assert veil("hi 日本 👍", true) == "░░ ░░░░ ░░"
+    assert veil("hi", false) == "hi"
+}

@@ -1,0 +1,48 @@
+namespace wansui
+
+test "a command carries what was typed, escaped" {
+    let line = Command.new("send").with("chat", "1@g.us").with("text", "a \"b\"\n@Ana").with("reply_to", "").mentions([Person { id: "7@s", name: "Ana" }]).line()
+    assert line == "{\"cmd\":\"send\",\"chat\":\"1@g.us\",\"text\":\"a \\\"b\\\"\\n@Ana\",\"mentions\":[{\"text\":\"@Ana\",\"id\":\"7@s\"}]}\n"
+}
+
+test "a message event is read" {
+    provide { std.sys.Clock.Fixed } {
+        let e = read_event(std.bytes.of_str("{\"ev\":\"message\",\"chat\":\"c\",\"id\":\"1\",\"from\":\"Ana\",\"text\":\"\",\"time\":5,\"forwarded\":\"\",\"reactions\":[{\"emoji\":\"x\",\"count\":2,\"mine\":true}],\"media\":{\"kind\":\"voice\",\"file\":\"\",\"play\":{\"file\":\"m:c|1\",\"duration\":4}},\"notify\":\"text\"}"))
+        let .Message { m, notify, .. } = e else { assert false; return }
+        assert notify == "text" && m.reactions[0].count == 2 && m.reactions[0].mine && m.forwarded == .Some("")
+        assert m.line() == "🎤 voice message"
+        let .Some(md) = m.media else { assert false; return }
+        assert md.play == "m:c|1" && md.seconds == 4 && md.is_sound()
+    }
+}
+
+test "broken and unknown lines do nothing" {
+    provide { std.sys.Clock.Fixed } {
+        for s in ["", "{", "[]", "3", "{\"ev\":7}", "{\"ev\":\"new thing\"}"] { assert read_event(std.bytes.of_str(s)) is .Other }
+        assert read_event(std.bytes.of_str("{\"ev\":\"message\",\"media\":[],\"poll\":3,\"time\":\"x\"}")) is .Message { .. }
+    }
+}
+
+priv fn at(id: str, time: i64) -> Message { Message { id: id.clone(), time } }
+priv fn ids(c: Chat) -> str { std.text.join([m.id.clone() for m in c.messages], " ") }
+
+test "messages keep their order" {
+    let c = Chat {}
+    for m in [at("b", 5), at("d", 9), at("c", 5)] { c.put(m.clone()) }
+    assert ids(c) == "b c d"
+    // Older ones that were asked for go before the first, also within the same second.
+    c.history = .Loading
+    c.anchor = "b"
+    for m in [at("y", 4), at("z", 5)] { c.put(m.clone()) }
+    assert ids(c) == "y z b c d"
+    c.put(Message { id: "c", time: 5, text: "changed" })
+    assert ids(c) == "y z b c d" && c.messages[3].text == "changed"
+}
+
+test "ticks only move on" {
+    let c = Chat { messages: [Message { id: "a", status: "delivered" }] }
+    c.mark("a", "sent")
+    assert c.messages[0].status == "delivered"
+    c.mark("a", "read")
+    assert c.messages[0].status == "read"
+}
