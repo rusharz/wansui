@@ -16,6 +16,13 @@ priv fn put_right(mut g: terminal.Grid, end: u64, y: u64, s: str, st: terminal.S
 priv fn put_middle(mut g: terminal.Grid, y: u64, s: str, st: terminal.Style) { put(mut g, less(g.cols, wide(s)) / 2, y, g.cols, s, st) }
 priv fn paint(mut g: terminal.Grid, r: Rect, bg: u32) { terminal.clear_rect(mut g, terminal.rect(r.x, r.y, r.w, r.h), ink(PLAIN, false, bg)) }
 
+/// The border around an area: one cell of air at its sides, none above or below.
+priv fn around(r: Rect) -> Rect { Rect { x: less(r.x, 2), y: less(r.y, 1), w: r.w + 4, h: r.h + 2 } }
+priv fn border(mut g: terminal.Grid, r: Rect, bg: u32 = PLAIN) {
+    let b = around(r)
+    terminal.draw_box(mut g, terminal.rect(b.x, b.y, b.w, b.h), .Rounded, ink(DIM, false, bg))
+}
+
 priv fn put_spans(mut g: terminal.Grid, x: u64, y: u64, w: u64, spans: Vec<Span>, under: u32) {
     let at: u64 = 0
     for s in spans {
@@ -25,7 +32,7 @@ priv fn put_spans(mut g: terminal.Grid, x: u64, y: u64, w: u64, spans: Vec<Span>
     }
 }
 
-/// The areas of the main screen; one without room is empty.
+/// The areas of the main screen, inside their borders; one without room is empty.
 @derive(Copy, Eq)
 pub struct Areas { pub list: Rect, pub talk: Rect, pub info: Rect }
 
@@ -34,18 +41,18 @@ pub fn App.areas(a: App, cols: u64, rows: u64) -> Areas {
     let none = Rect {}
     // One thing at a time in a narrow window.
     if cols < 72 {
-        let all = Rect { x: 1, y: 2, w: less(cols, 2), h }
+        let all = Rect { x: 2, y: 2, w: less(cols, 4), h }
         return if a.focus == .List { Areas { list: all, talk: none, info: none } } else { Areas { list: none, talk: all, info: none } }
     }
     // Whatever the layout, there is a list while it has the keys.
     let list_w = if a.layout == 0 || a.focus == .List { std.num.clamp(cols * 28 / 100, 26, 42) } else { 0 }
     let info_w: u64 = if a.layout < 2 && less(cols, list_w) >= 88 { 26 } else { 0 }
-    let x = 1 + if list_w > 0 { list_w + 3 } else { 0 }
-    let talk_w = less(cols, x + 1 + if info_w > 0 { info_w + 3 } else { 0 })
+    let x = 2 + if list_w > 0 { list_w + 4 } else { 0 }
+    let talk_w = less(cols, x + 2 + if info_w > 0 { info_w + 4 } else { 0 })
     Areas {
-        list: if list_w > 0 { Rect { x: 1, y: 2, w: list_w, h } } else { none }
+        list: if list_w > 0 { Rect { x: 2, y: 2, w: list_w, h } } else { none }
         talk: Rect { x, y: 2, w: talk_w, h }
-        info: if info_w > 0 { Rect { x: x + talk_w + 3, y: 2, w: info_w, h } } else { none }
+        info: if info_w > 0 { Rect { x: x + talk_w + 4, y: 2, w: info_w, h } } else { none }
     }
 }
 
@@ -61,9 +68,9 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
     put(mut g, 1, 0, 10, "wansui", ink(ACCENT, true))
     put_right(mut g, g.cols - 1, 0, a.my_name, ink(PLAIN, true))
     put_right(mut g, less(g.cols, wide(a.my_name) + 2), 0, "●", ink(if a.online { GREEN } else { ACCENT }))
-    if r.list.w > 0 { a.draw_list(mut g, r.list) }
+    if r.list.w > 0 { border(mut g, r.list); a.draw_list(mut g, r.list) }
     if r.talk.w > 0 { a.draw_talk(mut g, r.talk) }
-    if r.info.w > 0 { a.draw_info(mut g, r.info) }
+    if r.info.w > 0 { border(mut g, r.info); a.draw_info(mut g, r.info) }
     let hints = if a.searching && a.focus == .List { "↑↓ pick  enter open  esc stop" } else {
         match a.focus {
             .List => if a.in_archive { "enter open  esc all chats  ? keys  q quit" } else { "enter open  / search  n notifications  ? keys  q quit" }
@@ -333,7 +340,7 @@ pub fn laid_out(d: Draft, w: u64) -> (Vec<str>, u64, u64) {
 }
 
 priv fn App.draw_talk(mut a: App, mut g: terminal.Grid, r: Rect) {
-    let .Some(i) = a.current() else { put(mut g, r.x, r.y + r.h / 2, r.w, "Pick a chat on the left.", ink(DIM)); return }
+    let .Some(i) = a.current() else { border(mut g, r); put(mut g, r.x, r.y + r.h / 2, r.w, "Pick a chat on the left.", ink(DIM)); return }
     a.zones.push(Zone { rect: r, hit: .Chat })
     let writing = a.focus == .Input
     let field = if a.path is .Some(p) { p.clone() } else { a.draft.clone() }
@@ -341,8 +348,18 @@ priv fn App.draw_talk(mut a: App, mut g: terminal.Grid, r: Rect) {
     let tall = std.num.min(std.num.clamp(lines.len(), 1, 6), std.num.max(r.h / 3, 1))
     // The input, with what it is for above it.
     let y0 = r.y + r.h - tall
-    paint(mut g, Rect { x: r.x, y: y0, w: r.w, h: tall }, FIELD)
-    a.zones.push(Zone { rect: Rect { x: r.x, y: y0, w: r.w, h: tall }, hit: .Input })
+    let input = Rect { x: r.x, y: y0, w: r.w, h: tall }
+    // The input has a border of its own, unless the window is too low for two.
+    let split = r.h >= 8
+    if split {
+        border(mut g, Rect { x: r.x, y: r.y, w: r.w, h: less(y0, r.y + 2) })
+        paint(mut g, around(input), FIELD)
+        border(mut g, input, FIELD)
+    } else {
+        border(mut g, r)
+        paint(mut g, input, FIELD)
+    }
+    a.zones.push(Zone { rect: if split { around(input) } else { input }, hit: .Input })
     put(mut g, r.x, y0, 2, "›", ink(if writing { ACCENT } else { DIM }, false, FIELD))
     let from = less(cy + 1, tall)
     for k in 0..tall { if from + k < lines.len() { put(mut g, r.x + 2, y0 + k, r.w - 2, lines[from + k], ink(PLAIN, false, FIELD)) } }
@@ -355,7 +372,8 @@ priv fn App.draw_talk(mut a: App, mut g: terminal.Grid, r: Rect) {
     if !a.reply_to.is_empty() { if a.chats[i].find(a.reply_to) is .Some(k) { let m: view Message = a.chats[i].messages[k]; notes.push(("↩ ", "${if m.mine { a.my_name } else { m.from }}: ${m.line()}")) } }
     if !a.editing.is_empty() { notes.push(("✎ ", "changing your message")) }
     if !a.attached.is_empty() { notes.push(("📎 ", file_name(a.attached))) }
-    let end = less(y0, notes.len())
+    let floor = if split { less(y0, 2) } else { y0 }
+    let end = less(floor, notes.len())
     for k in 0..notes.len() {
         let w = wide(notes[k].0)
         put(mut g, r.x, end + k, w, notes[k].0, ink(ACCENT))
@@ -379,7 +397,7 @@ priv fn App.draw_talk(mut a: App, mut g: terminal.Grid, r: Rect) {
         if w + 4 < r.w { put_fit(mut g, r.x + w, top, r.w - w, state, ink(DIM)) }
         top += 1
     }
-    a.draw_lines(mut g, Rect { x: r.x, y: top, w: r.w, h: less(less(end, 1), top) }, i)
+    a.draw_lines(mut g, Rect { x: r.x, y: top, w: r.w, h: less(if split && end == floor { end } else { less(end, 1) }, top) }, i)
     if !a.suggested.is_empty() && writing {
         let n = std.num.min(a.suggested.len(), 6)
         let skip = less(a.suggest_at + 1, n)
