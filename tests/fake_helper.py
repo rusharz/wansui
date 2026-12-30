@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stands in for uc-whatsapp: the same lines on stdin and stdout, with made-up chats.
 
-FAKE_LOGIN=1 starts unlinked. FAKE_LOG=file keeps the commands it got.
+FAKE_LOGIN=1 starts unlinked. FAKE_DEMO=1 has the chats of the README's screenshot. FAKE_LOG=file keeps the commands it got.
 """
 import json, os, sqlite3, struct, sys, time, zlib
 
@@ -50,29 +50,41 @@ titles = {ANA: "Ana Putri", FAM: "Keluarga Besar", SARI: "Sari", WORK: "Kantor"}
 order = {ANA: 9, FAM: 8, SARI: 7, WORK: 0}
 unread = {ANA: 2, FAM: 0, SARI: 0, WORK: 3}
 sent = 0
+name = "Me"
+pinned, archived, about, members = ["999@lid"], [WORK], {}, {FAM: 12}
+pictures = {
+    "sunset": (480, 300, lambda x, y: (int(250 - 90 * y), int(170 - 130 * y), int(60 + 100 * y)) if (x - .5) ** 2 * 2.5 + (y - .5) ** 2 > .02 else (255, 240, 170)),
+    "p:ana": (96, 96, lambda x, y: (int(60 + 150 * x), 90, int(220 - 100 * y))),
+}
+if os.environ.get("FAKE_DEMO"):
+    import demo
+    from demo import about, archived, members, order, pictures, pinned, titles, unread
+    store, name = demo.chats(msg), demo.NAME
 
 
 def chat(id):
     m = store[id][-1]
-    say("chat", id=id, title=titles[id], order=order[id], unread=unread[id], photo="p:ana" if id == ANA else "",
-        last=dict(id=m["id"], **{"from": m["from"]}, text=m["text"] or "[media]", time=m["time"], mine=m["mine"]))
+    say("chat", id=id, title=titles[id], order=order[id], unread=unread[id], photo="p:ana" if id == ANA else "p:" + id if "p:" + id in pictures else "",
+        last=dict(id=m["id"], **{"from": m["from"]}, text=m["text"] or ("📊 " + m["poll"]["question"] if "poll" in m else "[" + m["media"]["kind"] + "]"), time=m["time"], mine=m["mine"]))
 
 
 def marks():
-    """The table whatsmeow keeps: Sari, under her hidden id, is pinned; the office is archived."""
+    """The table whatsmeow keeps: Sari, under a hidden id, is pinned; the office is archived."""
     db = sqlite3.connect(os.path.join(here, "wa.db"))
     db.executescript("""
         CREATE TABLE IF NOT EXISTS whatsmeow_chat_settings (our_jid TEXT, chat_jid TEXT, muted_until BIGINT NOT NULL DEFAULT 0,
           pinned BOOLEAN NOT NULL DEFAULT false, archived BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (our_jid, chat_jid));
         CREATE TABLE IF NOT EXISTS whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);
         INSERT OR REPLACE INTO whatsmeow_lid_map VALUES ('999', '628222');
-        INSERT OR REPLACE INTO whatsmeow_chat_settings VALUES ('me', '999@lid', 0, true, false), ('me', '88@g.us', 0, false, true), ('me', '77@g.us', 0, false, false);""")
+        DELETE FROM whatsmeow_chat_settings;""")
+    db.executemany("INSERT INTO whatsmeow_chat_settings VALUES ('me', ?, 0, ?, ?)", [(c, True, False) for c in pinned] + [(c, False, True) for c in archived])
+    db.commit()
     db.close()
 
 
 def ready():
     marks()
-    say("auth", state="ready", name="Rusha", id="me")
+    say("auth", state="ready", name=name, id="me")
     for c in store:
         chat(c)
 
@@ -99,13 +111,11 @@ for line in sys.stdin:
         unread[c["chat"]] = 0
         chat(c["chat"])
     elif cmd == "info":
-        say("info", chat=c["chat"], text="At the beach 🌊", members=12 if c["chat"] == FAM else 0)
+        say("info", chat=c["chat"], text=about.get(c["chat"], "At the beach 🌊"), members=members.get(c["chat"], 0))
     elif cmd == "download":
         f = c["file"]
-        if f == "sunset":
-            say("file", file=f, path=picture(f, 480, 300, lambda x, y: (int(250 - 90 * y), int(170 - 130 * y), int(60 + 100 * y)) if (x - .5) ** 2 * 2.5 + (y - .5) ** 2 > .02 else (255, 240, 170)))
-        elif f == "p:ana":
-            say("file", file=f, path=picture("ana", 96, 96, lambda x, y: (int(60 + 150 * x), 90, int(220 - 100 * y))))
+        if f in pictures:
+            say("file", file=f, path=picture(f.replace(":", "-"), *pictures[f]))
         else:
             say("error", text="this file is not here")
     elif cmd in ("send", "send_file"):

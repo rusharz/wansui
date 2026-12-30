@@ -8,6 +8,10 @@ answers, reactions, editing, deleting, @mentions, files, voice messages, search,
 typing and online state, the pinned and archived chats of your phone, and a blur for the
 chat list (`b`). `?` shows every key.
 
+![wansui showing a group chat with a photo, reactions, a voice message and a poll](docs/screenshot.png)
+
+The people and chats in the picture are made up.
+
 ## Install
 
     ./install.sh
@@ -49,6 +53,8 @@ read, not voted in.
 
     WANSUI_HELPER=$PWD/tests/fake_helper.py XDG_DATA_HOME=/tmp/wansui blood run
 
+With `FAKE_DEMO=1` too, it has the chats of the screenshot.
+
 | | |
 |---|---|
 | `model` `wire` | chats and messages; the helper's JSON lines |
@@ -57,5 +63,7 @@ read, not voted in.
 | `phone` `table` | pinned and archived chats, read from a copy of the helper's database |
 | `link` `desktop` `main` | the helper process, the desktop, the loop |
 
-`helper/` is `helpers/whatsapp` of underchat at commit `d5886da` (2026-12-24), under the MIT licence in
-`helper/LICENSE`.
+## Licence
+
+MIT, see `LICENSE`. `helper/` is `helpers/whatsapp` of underchat at commit `d5886da` (2026-12-24),
+copyright tarilka0gg, also MIT: see `helper/LICENSE`.

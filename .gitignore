@@ -8,3 +8,4 @@
 *.obj
 /wansui
 /helper/uc-whatsapp
+__pycache__/
