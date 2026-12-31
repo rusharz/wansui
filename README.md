@@ -30,6 +30,18 @@ WhatsApp does not support other clients, and may block accounts that use them.
 Optional: `mpv` for sound and video, `wl-clipboard` or `xclip` to paste pictures, `notify-send` and
 `xdg-open`.
 
+## Memory
+
+About 60 to 70 MB in all, measured on Linux in the first minutes after starting:
+
+| | |
+|---|---|
+| `wansui` | 23 MB |
+| `uc-whatsapp` | 38 to 48 MB |
+
+It grows with use: wansui keeps up to about 64 MB of the pictures it has shown, then lets go of those
+not seen for longest. Videos play in `mpv`, which is not counted here.
+
 ## Files
 
 | | |
