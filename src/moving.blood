@@ -1,0 +1,124 @@
+/// Moving stickers: animated WebP, one frame at a time, so that only the frame on show is in memory.
+namespace wansui
+
+/// Larger ones stay still.
+priv const MOST_PIXELS: u64 = 1_048_576
+
+@derive(Copy)
+priv struct Part {
+    x: u64, y: u64, w: u64, h: u64
+    /// Where its picture is in the file.
+    from: u64, to: u64
+    ms: u64
+    /// Laid over what is there, or in its place; and cleared away after it.
+    over: bool, clear: bool
+}
+
+pub struct Reel {
+    priv bytes: Vec<u8>
+    priv parts: Vec<Part>
+    pub canvas: image.Image
+    /// The next frame.
+    pub at: u64 = 0
+}
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v = v * 256 + b[at + n - 1 - i].to_u64() }; v }
+priv fn push_le(mut out: Vec<u8>, v: u64, n: u64) { let left = v; for _ in 0..n { out.push((left % 256).to_u8()); left = left / 256 } }
+priv fn is_chunk(b: [u8], at: u64, name: [u8]) -> bool { at + 8 <= b.len() && std.bytes.eq(b[at..at + 4], name) }
+
+/// The canvas and the frames of an animated WebP; no frames when it is anything else.
+priv fn parts_of(b: [u8]) -> (u64, u64, Vec<Part>) {
+    let parts: Vec<Part> = []
+    if b.len() < 30 || !is_chunk(b, 0, b"RIFF") || !std.bytes.eq(b[8..12], b"WEBP") || !is_chunk(b, 12, b"VP8X") || (b[20] & 2) == 0 { return (0, 0, parts) }
+    let (w, h) = (le(b, 24, 3) + 1, le(b, 27, 3) + 1)
+    if w * h > MOST_PIXELS { return (0, 0, parts) }
+    let at: u64 = 12
+    while at + 8 <= b.len() {
+        let end = at + 8 + le(b, at + 4, 4)
+        if end > b.len() { break }
+        if is_chunk(b, at, b"ANMF") && end >= at + 32 {
+            let p = at + 8
+            let ms = le(b, p + 12, 3)
+            let part = Part {
+                x: le(b, p, 3) * 2, y: le(b, p + 3, 3) * 2, w: le(b, p + 6, 3) + 1, h: le(b, p + 9, 3) + 1, from: p + 16, to: end
+                // As browsers do: no time given means a usual one.
+                ms: if ms <= 10 { 100 } else { ms }, over: (b[p + 15] & 2) == 0, clear: (b[p + 15] & 1) == 1
+            }
+            if part.x + part.w > w || part.y + part.h > h { return (0, 0, []) }
+            parts.push(part)
+        }
+        at = end + end % 2
+    }
+    (w, h, parts)
+}
+
+/// Whether there is more than one frame in this file.
+pub fn is_moving(b: [u8]) -> bool { let (_, _, parts) = parts_of(b); parts.len() > 1 }
+
+pub fn Reel.open(move bytes: Vec<u8>) -> Option<Reel> {
+    let (w, h, parts) = parts_of(bytes)
+    if parts.len() < 2 { return .None }
+    let canvas = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled(w * h * 4, 0) }
+    .Some(Reel { bytes, parts, canvas })
+}
+
+/// A frame as a WebP file of its own.
+priv fn Reel.still(r: Reel, p: Part) -> Vec<u8> {
+    let b: [u8] = r.bytes
+    let body: Vec<u8> = Vec.with_capacity(p.to - p.from + 32)
+    body.push_bytes(b"WEBP")
+    if is_chunk(b, p.from, b"ALPH") {
+        body.push_bytes(b"VP8X")
+        push_le(mut body, 10, 4)
+        push_le(mut body, 16, 4)
+        push_le(mut body, p.w - 1, 3)
+        push_le(mut body, p.h - 1, 3)
+    }
+    let at = p.from
+    while at + 8 <= p.to {
+        let end = at + 8 + le(b, at + 4, 4)
+        if end > p.to { break }
+        if is_chunk(b, at, b"ALPH") || is_chunk(b, at, b"VP8 ") || is_chunk(b, at, b"VP8L") {
+            body.push_bytes(b[at..end])
+            if end % 2 != at % 2 { body.push(0) }
+        }
+        at = end + (end - at) % 2
+    }
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 8)
+    out.push_bytes(b"RIFF")
+    push_le(mut out, body.len(), 4)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Puts the next frame on the canvas. Returns how long it stays, in milliseconds.
+pub fn Reel.next(mut r: Reel) -> Option<u64> {
+    let p = r.parts[r.at]
+    let w = r.canvas.w.to_u64()
+    if r.at == 0 { r.canvas.pixels = Vec.filled(w * r.canvas.h.to_u64() * 4, 0) }
+    else {
+        let q = r.parts[r.at - 1]
+        if q.clear { for y in q.y..q.y + q.h { for i in (y * w + q.x) * 4..(y * w + q.x + q.w) * 4 { r.canvas.pixels[i] = 0 } } }
+    }
+    let f = image.decode(r.still(p), image.Caps.default()) ?? return .None
+    if f.w.to_u64() != p.w || f.h.to_u64() != p.h { return .None }
+    for y in 0..p.h {
+        let (from, to) = (y * p.w * 4, ((p.y + y) * w + p.x) * 4)
+        for x in 0..p.w { lay(mut r.canvas.pixels, to + x * 4, f.pixels, from + x * 4, p.over) }
+    }
+    r.at = (r.at + 1) % r.parts.len()
+    .Some(p.ms)
+}
+
+/// One pixel put over another, or in its place.
+@inline
+priv fn lay(mut to: Vec<u8>, t: u64, from: Vec<u8>, s: u64, over: bool) {
+    let a = from[s + 3].to_u32()
+    if over && a == 0 { return }
+    let under = to[t + 3].to_u32()
+    if !over || a == 255 || under == 0 { for c in 0..4u64 { to[t + c] = from[s + c] }; return }
+    let rest = under * (255 - a) / 255
+    let sum = a + rest
+    for c in 0..3u64 { to[t + c] = ((from[s + c].to_u32() * a + to[t + c].to_u32() * rest) / sum).to_u8() }
+    to[t + 3] = sum.to_u8()
+}

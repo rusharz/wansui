@@ -326,3 +326,27 @@ test "a picked picture is shown whole" {
         assert picture_cells_seen(mut a) == 32
     }
 }
+
+test "a sticker's sound is played and stopped" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = opened()
+        hear(mut a, [r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m4","from":"Budi","mine":false,"text":"","time":1700000300,"media":{"kind":"sticker","file":"m:b|m4","path":"/s.webp","w":8,"h":8,"play":{"file":"s:b|m4","duration":4}}}"#])
+        a.focus = .Chat
+        a.picked = "m4"
+        let _ = asked(mut a, "")
+        press(mut a, "\n")
+        assert asked(mut a, "\"file\":\"s:b|m4\"")
+        hear(mut a, [r#"{"ev":"file","file":"s:b|m4","path":"/s.ogg"}"#])
+        assert a.playing == "m4"
+        assert a.jobs.any { j => j is .Sound("/s.ogg") }
+        a.jobs = []
+        press(mut a, "\n")
+        assert a.playing == ""
+        assert a.jobs.any { j => j is .StopSound }
+        // One without a sound is shown big.
+        hear(mut a, [r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m5","from":"Budi","mine":false,"text":"","time":1700000400,"media":{"kind":"sticker","file":"m:b|m5","path":"/s.webp","w":8,"h":8}}"#])
+        a.picked = "m5"
+        press(mut a, "\n")
+        assert a.over is .Picture("m5")
+    }
+}

@@ -1138,6 +1138,14 @@ func (a *app) fetch(file string) ([]byte, string, error) {
 	if kind == "t" {
 		return thumbnail(r.msg), ".jpg", nil
 	}
+	if kind == "s" {
+		s := unwrap(r.msg).GetStickerMessage().GetAudioMessage()
+		if s == nil {
+			return nil, "", nil
+		}
+		b, err := cli.Download(ctx, s)
+		return b, ext(s.GetMimetype(), ".ogg"), err
+	}
 	d, e := downloadable(r.msg)
 	dm, ok := d.(whatsmeow.DownloadableMessage)
 	if !ok {

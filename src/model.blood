@@ -17,6 +17,8 @@ pub struct Media {
 
 pub fn Media.is_sound(m: Media) -> bool { m.kind == "voice" || m.kind == "audio" }
 pub fn Media.moves(m: Media) -> bool { m.is_sound() || m.kind == "video" || m.kind == "round" || m.kind == "gif" }
+/// A sticker that comes with a sound.
+pub fn Media.is_sounding_sticker(m: Media) -> bool { m.kind == "sticker" && !m.play.is_empty() }
 
 pub struct Reaction { pub emoji: str, pub count: u64 = 1, pub mine: bool = false }
 

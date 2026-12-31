@@ -380,6 +380,27 @@ func TestMediaSaysWhereItsFileIs(t *testing.T) {
 	}
 }
 
+func TestStickerWithSound(t *testing.T) {
+	a := testApp(t)
+	st := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{IsAnimated: proto.Bool(true),
+		Audio: &waE2E.StickerMessage_AudioMessage{AudioMessage: &waE2E.AudioMessage{Seconds: proto.Uint32(4), Mimetype: proto.String("audio/ogg; codecs=opus")}}}}
+	put(t, a, "bare", 100, st)
+	put(t, a, "wrapped", 101, &waE2E.Message{AudioStickerMessage: &waE2E.FutureProofMessage{Message: st}})
+	put(t, a, "silent", 102, &waE2E.Message{StickerMessage: &waE2E.StickerMessage{}})
+	for _, id := range []string{"bare", "wrapped"} {
+		r, _ := a.store.getMsg(group, id)
+		md, _ := a.msgEvent(r)["media"].(map[string]any)
+		play, _ := md["play"].(map[string]any)
+		if md["kind"] != "sticker" || play["file"] != "s:"+group+"|"+id || play["duration"] != uint32(4) {
+			t.Fatalf("%s: %v", id, md)
+		}
+	}
+	r, _ := a.store.getMsg(group, "silent")
+	if md := mediaOf(r); md["kind"] != "sticker" || md["play"] != nil {
+		t.Fatalf("silent: %v", md)
+	}
+}
+
 // A muted group still tells of what is to us.
 func TestToMe(t *testing.T) {
 	a := testApp(t)

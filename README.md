@@ -4,7 +4,8 @@ WhatsApp in the terminal, written in [Blood](https://github.com/anomalyco/blood)
 remake of [underchat](https://github.com/tarilka0gg/underchat).
 
 Chats with unread counts, pictures (real pixels in kitty, Ghostty and underterm, half blocks elsewhere),
-answers, reactions, editing, deleting, @mentions, files, voice messages, search, notifications,
+answers, reactions, editing, deleting, @mentions, files, voice messages, moving stickers and those with
+sound, search, notifications,
 typing and online state, the pinned and archived chats of your phone, and a blur for the
 chat list (`b`). `?` shows every key.
 
@@ -19,7 +20,8 @@ The people and chats in the picture are made up.
 It builds two programs and puts them in `~/.local/bin` (or in `$BIN`). It needs Blood, Clang 16+ and Go.
 
 - **wansui** is all of the app, in Blood.
-- **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions. It does WhatsApp's encryption
+- **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions and
+  to give stickers their sound. It does WhatsApp's encryption
   and protocol, through the Go library [whatsmeow](https://github.com/tulir/whatsmeow).
 
 wansui looks for the helper in `$WANSUI_HELPER`, then beside itself, then in the `PATH`.
@@ -41,6 +43,8 @@ About 60 to 70 MB in all, measured on Linux in the first minutes after starting:
 
 It grows with use: wansui keeps up to about 64 MB of the pictures it has shown, then lets go of those
 not seen for longest. Videos play in `mpv`, which is not counted here.
+Moving stickers are read one frame at a time. They play three times while in view, and for as long as
+they are picked; that takes some processor time, and none while the window is away.
 
 ## Files
 
@@ -54,7 +58,7 @@ not seen for longest. Videos play in `mpv`, which is not counted here.
 
 From underchat: Telegram, Discord, calls, several accounts, the command line and MCP server, more
 windows on one session, video inside the terminal, and the sticker and GIF picker. Polls can be
-read, not voted in.
+read, not voted in. WhatsApp's own drawn (Lottie) stickers can't be shown.
 
 ## Working on it
 
@@ -71,7 +75,7 @@ With `FAKE_DEMO=1` too, it has the chats of the screenshot.
 |---|---|
 | `model` `wire` | chats and messages; the helper's JSON lines |
 | `app` `keys` `draft` | the state and what changes it. They only ask for outside work. |
-| `talk` `view` `pictures` `qr` | drawing |
+| `talk` `view` `pictures` `moving` `qr` | drawing |
 | `phone` `table` | pinned and archived chats, read from a copy of the helper's database |
 | `link` `desktop` `main` | the helper process, the desktop, the loop |
 

@@ -416,8 +416,8 @@ priv fn App.media_of(a: App, id: str) -> Option<Media> {
 pub fn App.act_on_media(mut a: App) {
     let id = a.media_message()
     let .Some(m) = a.media_of(id) else { a.say("no picture or sound here"); return }
-    if !m.moves() { a.picked = id.clone(); a.over = .Picture(id); return }
-    if m.is_sound() && a.playing == id { a.playing = ""; a.jobs.push(.StopSound); return }
+    if !m.moves() && !m.is_sounding_sticker() { a.picked = id.clone(); a.over = .Picture(id); return }
+    if (m.is_sound() || m.is_sounding_sticker()) && a.playing == id { a.playing = ""; a.jobs.push(.StopSound); return }
     if m.play.is_empty() { a.say("this can only be played on your phone"); return }
     if !m.play_path.is_empty() { a.play_file(id, m.kind, m.play_path); return }
     a.say("loading…")
@@ -433,7 +433,9 @@ priv fn App.fetch(mut a: App, file: str, move then: Then, kind: str) {
 
 pub fn App.play_file(mut a: App, id: str, kind: str, path: str) {
     a.note = ""
-    if kind == "voice" || kind == "audio" { a.playing = id.clone(); a.jobs.push(.Sound(path.clone())) } else { a.jobs.push(.Video(path.clone(), kind == "gif")) }
+    // Its picture starts over with its sound.
+    if kind == "sticker" { if a.media_of(id) is .Some(m) { a.album.rewind(m.path) } }
+    if kind == "sticker" || kind == "voice" || kind == "audio" { a.playing = id.clone(); a.jobs.push(.Sound(path.clone())) } else { a.jobs.push(.Video(path.clone(), kind == "gif")) }
 }
 
 /// Opens a picture or video in the desktop's own program.

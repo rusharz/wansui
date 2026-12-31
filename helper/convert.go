@@ -22,6 +22,10 @@ func unwrap(m *waE2E.Message) *waE2E.Message {
 			m = m.GetViewOnceMessageV2().GetMessage()
 		case m.GetViewOnceMessageV2Extension().GetMessage() != nil:
 			m = m.GetViewOnceMessageV2Extension().GetMessage()
+		case m.GetAudioStickerMessage().GetMessage() != nil:
+			m = m.GetAudioStickerMessage().GetMessage()
+		case m.GetLottieStickerMessage().GetMessage() != nil:
+			m = m.GetLottieStickerMessage().GetMessage()
 		case m.GetDocumentWithCaptionMessage().GetMessage() != nil:
 			m = m.GetDocumentWithCaptionMessage().GetMessage()
 		case m.GetEditedMessage().GetMessage() != nil:
@@ -282,7 +286,7 @@ func kindOf(m *waE2E.Message) string {
 }
 
 // File ids: "m:<chat>|<id>" the media itself, "t:<chat>|<id>" its small
-// preview, "p:<jid>" a profile picture.
+// preview, "s:<chat>|<id>" a sticker's sound, "p:<jid>" a profile picture.
 func mediaID(prefix, chat, id string) string { return prefix + ":" + chat + "|" + id }
 
 // The `media` object of a message, or nil.
@@ -303,7 +307,11 @@ func mediaOf(r msgRow) map[string]any {
 		if w == 0 || h == 0 {
 			w, h = 512, 512
 		}
-		return map[string]any{"kind": "sticker", "file": full, "w": w, "h": h}
+		md := map[string]any{"kind": "sticker", "file": full, "w": w, "h": h}
+		if s := s.GetAudioMessage(); s != nil {
+			md["play"] = map[string]any{"file": mediaID("s", r.chat, r.id), "duration": s.GetSeconds(), "size": s.GetFileLength()}
+		}
+		return md
 	case "gif":
 		v := m.GetVideoMessage()
 		md := map[string]any{"kind": "gif", "file": "", "w": v.GetWidth(), "h": v.GetHeight(),

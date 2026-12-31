@@ -486,7 +486,12 @@ priv fn App.draw_right(a: App, mut g: terminal.Grid, end: u64, y: u64, spans: Ve
 /// Rows `s.row..to` of a message's picture.
 priv fn App.draw_media(mut a: App, mut g: terminal.Grid, i: u64, k: u64, x: u64, y: u64, s: Strip, to: u64) {
     let .Some(md) = a.chats[i].messages[k].media.clone() else { return }
-    if md.path.is_empty() { a.want(md.file) } else if a.album.find(md.path) is .Some(p) { a.album.draw(mut g, p, .Talk, x, y, s.cols, s.rows, s.row, to); return }
+    if md.path.is_empty() { a.want(md.file) } else if a.album.find(md.path) is .Some(p) {
+        let id = a.chats[i].messages[k].id.clone()
+        if md.kind == "sticker" { a.album.play(p, s.cols, s.rows, a.picked == id || a.playing == id) }
+        a.album.draw(mut g, p, .Talk, x, y, s.cols, s.rows, s.row, to)
+        return
+    }
     paint(mut g, Rect { x, y, w: s.cols, h: to - s.row }, FIELD)
     let why = if a.album.broken.contains(md.path) { "can't be shown" } else { "loading…" }
     put_fit(mut g, x + 1, y + (to - s.row) / 2, less(s.cols, 2), why, ink(DIM, false, FIELD))
@@ -529,6 +534,7 @@ priv fn App.draw_big(mut a: App, mut g: terminal.Grid, id: str) {
         // As large as the window lets it be.
         let grow = std.num.max(std.num.min(g.cols * a.album.cell_w / pw, rows * a.album.cell_h / ph), 1)
         let (w, h) = a.album.cells(pw * grow, ph * grow, g.cols, rows)
+        if md.kind == "sticker" { a.album.play(p, w, h, true) }
         a.album.draw(mut g, p, .Big, (g.cols - w) / 2, (rows - h) / 2, w, h, 0, h)
     } else { put_middle(mut g, g.rows / 2, if a.album.broken.contains(md.path) { "this picture can't be shown; O opens it in another program" } else { "loading…" }, ink(DIM)) }
     put_fit(mut g, 1, g.rows - 1, g.cols / 2, "${if m.mine { a.my_name } else { m.from }}  ${m.text.replace("\n", " ")}", ink(PLAIN))

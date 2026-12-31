@@ -17,21 +17,52 @@ pub struct Picture {
     pub path: str
     pub id: u64
     pub kept: image.Image
+    pub moves: bool = false
     pub used: u64 = 0
     pub fitted: Vec<Fitted> = []
 }
 
 /// Where a picture is used: each use can have its own size at the same time.
+/// Frames of a moving one take turns in two, so that the one on show is never written over.
 @derive(Copy, Eq)
-pub enum Slot { Talk, Face, Big }
+pub enum Slot { Talk, Face, Big, Even, Odd }
 
-priv fn Slot.number(s: Slot) -> u64 { match s { .Talk => 0, .Face => 1, .Big => 2 } }
+priv fn Slot.number(s: Slot) -> u64 { match s { .Talk => 0, .Face => 1, .Big => 2, .Even => 3, .Odd => 4 } }
+priv fn Slot.is_frame(s: Slot) -> bool { s == .Even || s == .Odd }
 
 @derive(Copy, Eq)
-pub struct Shot { pub id: u64, pub slot: Slot, pub cols: u64, pub rows: u64 }
+pub struct Shot { pub id: u64, pub slot: Slot, pub cols: u64, pub rows: u64, pub turn: u64 = 0 }
+
+/// A moving picture in view.
+pub struct Film {
+    pub path: str
+    priv id: u64
+    /// The size it is shown at, in cells.
+    priv cols: u64
+    priv rows: u64
+    /// One while it plays.
+    priv reels: Vec<Reel> = []
+    /// The frame on show, scaled; nothing before the first.
+    priv frame: Option<image.Image> = .None
+    priv turn: u64 = 0
+    /// When the next frame is due, in milliseconds.
+    priv due: u64 = 0
+    priv rounds: u64 = 0
+    /// It goes on for as long as this is set.
+    priv hold: bool = false
+    pub rests: bool = false
+    priv seen: u64
+}
+
+/// How often a moving picture plays before it rests.
+priv const ROUNDS: u64 = 3
+/// The longest side of a frame sent to the terminal, which enlarges it as needed.
+priv const FRAME_SIDE: u64 = 320
 
 pub struct Album {
     pub pictures: Vec<Picture> = []
+    pub films: Vec<Film> = []
+    priv turns: u64 = 0
     /// Files to read before the next drawing, and those that are no pictures.
     pub wanted: Vec<str> = []
     pub broken: Set<str> = []
@@ -101,17 +132,81 @@ priv fn read_picture(bytes: [u8]) -> Option<image.Image> {
 
 /// Reads one wanted file. Returns whether there was one.
 pub fn Album.load(mut b: Album) -> bool needs { std.sys.Fs } {
-    if b.wanted.is_empty() { return false }
+    if b.wanted.is_empty() { return b.load_film() }
     let path = b.wanted.pop() ?? return false
     let bytes = std.sys.Fs.read(path) ?? []
     if read_picture(bytes) is .Some(kept) {
         let id = b.next_id
         b.next_id += 1
         let used = b.drawings
-        b.pictures.push(Picture { path, id, kept, used })
+        b.pictures.push(Picture { path, id, kept, used, moves: is_moving(bytes) })
         b.shrink()
     } else { b.broken.insert(path) }
     true
+}
+
+/// Reads one moving picture that is to play. Returns whether there was one.
+priv fn Album.load_film(mut b: Album) -> bool needs { std.sys.Fs } {
+    let k = b.films.find_index({ f => f.reels.is_empty() && !f.rests }) ?? return false
+    let bytes = std.sys.Fs.read(b.films[k].path) ?? []
+    if Reel.open(move bytes) is .Some(r) { b.films[k].reels.push(r) } else { b.films[k].rests = true }
+    true
+}
+
+/// Has picture `i`, which is in view, play if it moves.
+pub fn Album.play(mut b: Album, i: u64, cols: u64, rows: u64, hold: bool) {
+    if !b.pictures[i].moves { return }
+    let seen = b.drawings
+    let path = b.pictures[i].path.clone()
+    if b.films.find_index({ f => f.path == path }) is .Some(k) {
+        if hold && !b.films[k].hold && b.films[k].rests { b.films[k].rests = false; b.films[k].rounds = 0; b.films[k].due = 0 }
+        b.films[k].hold = hold
+        b.films[k].seen = seen
+        b.films[k].cols = cols
+        b.films[k].rows = rows
+        return
+    }
+    let id = b.pictures[i].id
+    b.films.push(Film { path, id, cols, rows, hold, seen })
+}
+
+/// Starts a moving picture over at the next drawing.
+pub fn Album.rewind(mut b: Album, path: str) { b.films.retain { f => f.path != path } }
+
+/// Moves on what is due. Returns whether anything changed.
+pub fn Album.step(mut b: Album, now: u64) -> bool {
+    let changed = false
+    for k in 0..b.films.len() {
+        if b.films[k].reels.is_empty() || b.films[k].due > now { continue }
+        changed = true
+        let due = if b.films[k].due == 0 { now } else { b.films[k].due }
+        // A few frames are passed over when it is late.
+        for _ in 0..5u64 {
+            if b.films[k].reels[0].at == 0 && b.films[k].rounds >= ROUNDS && !b.films[k].hold { b.films[k].rest(); break }
+            let ms = b.films[k].reels[0].next() ?? { b.films[k].rest(); break }
+            if b.films[k].reels[0].at == 0 { b.films[k].rounds += 1 }
+            due += ms
+            if due > now { break }
+        }
+        if b.films[k].rests { continue }
+        b.films[k].due = std.num.max(due, now + 10)
+        let (w, h) = fit_in(b.films[k].cols * b.cell_w, b.films[k].rows * b.cell_h, FRAME_SIDE, FRAME_SIDE)
+        let scaled = image.resize(b.films[k].reels[0].canvas, w.to_u32(), h.to_u32()) ?? { b.films[k].rest(); continue }
+        b.films[k].frame = .Some(scaled)
+        b.turns += 1
+        b.films[k].turn = b.turns
+    }
+    changed
+}
+
+/// Its first frame stays, and the rest is let go.
+priv fn Film.rest(mut f: Film) { f.rests = true; f.reels = []; f.frame = .None }
+
+/// When the next frame is due, in milliseconds.
+pub fn Album.due(b: Album) -> Option<u64> {
+    let first: Option<u64> = .None
+    for f in b.films { if !f.reels.is_empty() { first = .Some(std.num.min(first ?? std.u64.MAX, f.due)) } }
+    first
 }
 
 /// Lets go of the pictures that were not drawn for longest.
@@ -127,7 +222,14 @@ priv fn Album.shrink(mut b: Album) {
     }
 }
 
-pub fn Album.start(mut b: Album) { b.shots = []; b.wanted = []; b.drawings += 1 }
+pub fn Album.start(mut b: Album) {
+    // Films out of view since the last drawing stop.
+    let last = b.drawings
+    b.films.retain { f => f.seen == last }
+    b.shots = []
+    b.wanted = []
+    b.drawings += 1
+}
 
 /// The picture in this file, when it has been read; else it will be.
 pub fn Album.find(mut b: Album, path: str) -> Option<u64> {
@@ -143,14 +245,18 @@ pub fn Album.cells(b: Album, w: u64, h: u64, cols: u64, rows: u64) -> (u64, u64)
     ((pw + b.cell_w - 1) / b.cell_w, (ph + b.cell_h - 1) / b.cell_h)
 }
 
-priv fn image_id(id: u64, slot: u64) -> u64 { IMAGE_BASE + id * 3 + slot }
+priv fn image_id(id: u64, slot: u64) -> u64 { IMAGE_BASE + id * 5 + slot }
 
 /// Draws rows `from..to` of picture `i`, which is `cols` by `rows` cells in all, with its first shown row at `y`.
 pub fn Album.draw(mut b: Album, mut g: terminal.Grid, i: u64, slot: Slot, x: u64, y: u64, cols: u64, rows: u64, from: u64, to: u64) {
     if cols == 0 || rows == 0 { return }
+    let id = b.pictures[i].id
+    let film = if slot == .Face { Option<u64>.None } else { b.films.find_index { f => f.id == id && f.frame is .Some(_) } }
     if b.graphics {
-        let id = b.pictures[i].id
-        let shot = Shot { id, slot, cols, rows }
+        let turn: u64 = 0
+        let slot = slot
+        if film is .Some(k) { turn = b.films[k].turn; slot = if turn % 2 == 0 { .Even } else { .Odd } }
+        let shot = Shot { id, slot, cols, rows, turn }
         if !b.shots.contains(shot) { b.shots.push(shot) }
         if b.marks.is_empty() {
             let c: u32 = 0x305
@@ -161,8 +267,18 @@ pub fn Album.draw(mut b: Album, mut g: terminal.Grid, i: u64, slot: Slot, x: u64
         for r in from..to { for c in 0..cols { put(mut g, x + c, y + r - from, 1, "$one${b.marks[r]}${b.marks[c]}", st) } }
         return
     }
+    if film is .Some(k) {
+        let .Some(now) = b.films[k].frame else { return }
+        let small = image.resize(now, cols.to_u32(), (rows * 2).to_u32()) ?? return
+        let image.Image { pixels, .. } = small
+        half_blocks(mut g, Fitted { w: cols, h: rows * 2, pixels: move pixels }, x, y, cols, from, to)
+        return
+    }
     let k = b.pictures[i].fit(cols, rows * 2) ?? return
-    let f: view Fitted = b.pictures[i].fitted[k]
+    half_blocks(mut g, b.pictures[i].fitted[k], x, y, cols, from, to)
+}
+
+priv fn half_blocks(mut g: terminal.Grid, f: Fitted, x: u64, y: u64, cols: u64, from: u64, to: u64) {
     for r in from..to { for c in 0..cols {
         let (up, down) = (f.pixel(c, r * 2), f.pixel(c, r * 2 + 1))
         let (glyph, st) = match (up, down) {
@@ -202,17 +318,28 @@ pub fn Gallery.sync(mut l: Gallery, b: Album) -> std.bytes.Bytes {
     let have = [p.id for p in b.pictures]
     for s in l.sent { if !have.contains(s.id) { forget(mut out, s) } }
     l.sent.retain { s => have.contains(s.id) }
+    // Frames of what no longer moves.
+    let moving = [s.id for s in b.shots if s.slot.is_frame()]
+    for s in l.sent { if s.slot.is_frame() && !moving.contains(s.id) { forget(mut out, s) } }
+    l.sent.retain { s => !s.slot.is_frame() || moving.contains(s.id) }
     for s in b.shots {
         if l.sent.contains(s) { continue }
         let id = image_id(s.id, s.slot.number())
-        if l.sent.find_index({ o => o.id == s.id && o.slot == s.slot }) is .Some(i) { l.sent[i] = s }
+        if l.sent.find_index({ o => o.id == s.id && o.slot == s.slot }) is .Some(i) {
+            l.sent[i] = s
+            if s.slot.is_frame() { b.send_frame(mut out, id, s.id) }
+        }
         else {
-            for p in b.pictures { if p.id == s.id { transmit(mut out, id, p.kept) } }
+            if s.slot.is_frame() { b.send_frame(mut out, id, s.id) } else { for p in b.pictures { if p.id == s.id { transmit(mut out, id, p.kept) } } }
             l.sent.push(s)
         }
         out.push_str("\x1b_Ga=p,U=1,q=2,i=$id,p=1,c=${s.cols},r=${s.rows}\x1b\\")
     }
     out
+}
+
+priv fn Album.send_frame(b: Album, mut out: std.bytes.Bytes, id: u64, picture: u64) {
+    for f in b.films { if f.id == picture { if f.frame is .Some(p) { transmit(mut out, id, p) } } }
 }
 
 /// What to write so the terminal frees all of it.

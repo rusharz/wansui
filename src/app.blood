@@ -602,7 +602,7 @@ pub fn App.ask_find(mut a: App, more: bool) {
 /// What is due by now. Returns whether the screen changed.
 pub fn App.tick(mut a: App, now: u64) -> bool {
     a.now = now
-    let changed = false
+    let changed = a.window && a.album.step(now)
     if a.ask_at is .Some(t) { if now >= t { a.ask_find(false); changed = true } }
     if a.load_at is .Some(t) { if now >= t && a.online { a.load_open(); changed = true } }
     for k in 0..a.outgoing.len() {
@@ -627,6 +627,8 @@ pub fn App.due(a: App) -> Option<u64> {
     if a.online { for o in a.outgoing { if o.again is .Some(t) { at.push(t) } } }
     if a.load_at is .Some(t) { if a.online { at.push(t) } }
     if !a.note.is_empty() { at.push(a.note_until) }
+    // Nothing moves while the window is away.
+    if a.window { if a.album.due() is .Some(t) { at.push(t) } }
     if at.is_empty() { return .None }
     let first = std.u64.MAX
     for t in at { first = std.num.min(first, t) }

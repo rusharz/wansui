@@ -132,6 +132,13 @@ pub fn App.talk(mut a: App, i: u64, w: u64) -> Vec<Line> {
                 let (cols, rows) = a.picture_cells(md, w)
                 for r in 0..rows { out.push(Line { message: .Some(k), strip: .Some(Strip { row: r, cols, rows }) }) }
             }
+            if md.is_sounding_sticker() {
+                let on = a.playing == m.id
+                out.push(Line { message: .Some(k), spans: [
+                    Span { s: if on { "■ " } else { "♪ " }, fg: ACCENT }
+                    Span { s: "${if md.seconds > 0 { "${clock_of(md.seconds)}  " } else { "" }}${if on { "playing, enter stops" } else { "enter plays" }}", fg: DIM }
+                ] })
+            }
             if !md.is_sound() && md.moves() {
                 let what = match md.kind { "gif" => "GIF", "round" => "video message", _ => "video" }
                 out.push(say_line(k, "▶ $what${if md.seconds > 0 { " ${clock_of(md.seconds)}" } else { "" }}  enter plays", DIM))
