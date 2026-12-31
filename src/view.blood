@@ -442,6 +442,8 @@ priv fn App.draw_lines(mut a: App, mut g: terminal.Grid, r: Rect, i: u64) {
     let end = total - a.scroll
     let start = less(end, r.h)
     let y0 = r.y + r.h - (end - start)
+    // Pictures span lines, so they are drawn once every line has its background.
+    let pictures: Vec<(u64, u64, Strip)> = []
     for l in start..end {
         let y = y0 + l - start
         let line = lines[l].clone()
@@ -459,9 +461,10 @@ priv fn App.draw_lines(mut a: App, mut g: terminal.Grid, r: Rect, i: u64) {
         for c in line.chips { a.zones.push(Zone { rect: Rect { x: x + c.x, y, w: c.w, h: 1 }, hit: .Reaction(id.clone(), c.emoji.clone()) }) }
         if line.strip is .Some(s) {
             if l > start && s.row > 0 { continue }
-            a.draw_media(mut g, i, k, x, y, s, std.num.min(s.rows, s.row + end - l))
+            pictures.push((l, k, s))
         }
     }
+    for (l, k, s) in pictures { a.draw_media(mut g, i, k, x, y0 + l - start, s, std.num.min(s.rows, s.row + end - l)) }
     if gutter < 5 { return }
     for l in less(start, 1)..end {
         if !lines[l].face { continue }

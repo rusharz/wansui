@@ -138,7 +138,7 @@ func (a *app) cmdFind(query string, more bool, id string) {
 	messages, files := 0, 0
 	const most = 40
 	_, err := a.store.search("", 1, func(r msgRow) bool {
-		in := text(r.msg)
+		in := a.shownText(r.msg)
 		for _, o := range pollOf(r.msg).GetOptions() {
 			in += "\n" + o.GetOptionName()
 		}

@@ -145,6 +145,37 @@ func TestMentionsBecomeNumbers(t *testing.T) {
 	}
 }
 
+func TestMentionsShowNames(t *testing.T) {
+	a := testApp(t)
+	const bob = "18597275504878@lid"
+	a.store.setName(ann, "Ann Lee")
+	a.store.setName(bob, "Bob")
+	raw := "@18597275504878 and @15550100001, not @1859727550487 or @15550100007"
+	m := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(raw),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{ann, bob, "15550100007@s.whatsapp.net"}}}}
+	put(t, a, "a", 100, m)
+	const want = "@Bob and @Ann Lee, not @1859727550487 or @+15550100007"
+	r, _ := a.store.getMsg(group, "a")
+	if got := a.msgEvent(r)["text"]; got != want {
+		t.Fatalf("text %q", got)
+	}
+	if got := a.lastText(r); got != want {
+		t.Fatalf("chat list %q", got)
+	}
+	// an answer whose quote doesn't say who it mentions
+	put(t, a, "b", 101, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("ok"),
+		ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("a"), QuotedMessage: &waE2E.Message{Conversation: proto.String(raw)}}}})
+	r, _ = a.store.getMsg(group, "b")
+	if got := a.msgEvent(r)["quote"]; got != want {
+		t.Fatalf("quote %q", got)
+	}
+	// and back, for an edit
+	shown, ms := a.named(raw, mentionsOf(m))
+	if back, jids := withMentions(shown, ms); back != raw || len(jids) != 3 {
+		t.Fatalf("back %q %v", back, jids)
+	}
+}
+
 func TestStatusOnlyMovesOn(t *testing.T) {
 	st, err := openDB(t.TempDir())
 	if err != nil {

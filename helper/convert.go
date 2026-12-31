@@ -143,6 +143,20 @@ func replyOf(m *waE2E.Message) *waE2E.ContextInfo {
 	return nil
 }
 
+// mentionsOf: who the message names with @, as WhatsApp's ids.
+func mentionsOf(m *waE2E.Message) []string {
+	m = unwrap(m)
+	for _, c := range []*waE2E.ContextInfo{
+		m.GetExtendedTextMessage().GetContextInfo(), m.GetImageMessage().GetContextInfo(),
+		m.GetVideoMessage().GetContextInfo(), m.GetDocumentMessage().GetContextInfo(),
+	} {
+		if ids := c.GetMentionedJID(); len(ids) > 0 {
+			return ids
+		}
+	}
+	return nil
+}
+
 // A message that is no message of its own: a reaction, an edit, a delete,
 // key exchange… (handled elsewhere or not shown).
 func isControl(m *waE2E.Message) bool {

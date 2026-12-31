@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,6 +99,52 @@ func (a *app) personName(jid string) string {
 	return j.User
 }
 
+// The name shown for an @mention: kept under the person's number or their
+// hidden id, whichever WhatsApp used.
+func (a *app) mentionName(j types.JID) string {
+	c := a.canon(j)
+	name := a.personName(c.String())
+	if c != j && name == "+"+c.User {
+		if n := a.personName(j.String()); n != j.User {
+			return n
+		}
+	}
+	return name
+}
+
+var mentionMark = regexp.MustCompile(`@[0-9]+`)
+
+// named: txt with WhatsApp's "@<number>" of each one in ids as "@Name", and
+// those names in the order they come (withMentions turns them back).
+func (a *app) named(txt string, ids []string) (string, []mention) {
+	if len(ids) == 0 {
+		return txt, nil
+	}
+	who := map[string]types.JID{}
+	for _, id := range ids {
+		if j, ok := jidOf(id); ok {
+			who["@"+j.User] = j.ToNonAD()
+		}
+	}
+	var ms []mention
+	txt = mentionMark.ReplaceAllStringFunc(txt, func(mark string) string {
+		j, ok := who[mark]
+		if !ok {
+			return mark
+		}
+		m := mention{Text: "@" + a.mentionName(j), ID: j.String()}
+		ms = append(ms, m)
+		return m.Text
+	})
+	return txt, ms
+}
+
+// shownText: a message's text with the names of those it mentions.
+func (a *app) shownText(m *waE2E.Message) string {
+	txt, _ := a.named(text(m), mentionsOf(m))
+	return txt
+}
+
 func (a *app) chatTitle(c chatRow) string {
 	j, _ := types.ParseJID(c.jid)
 	if j.Server == types.GroupServer {
@@ -122,7 +169,7 @@ func (a *app) msgEvent(r msgRow) map[string]any {
 		from = r.push
 	}
 	ev := map[string]any{"ev": "message", "chat": r.chat, "id": r.id, "from": from, "mine": r.fromMe,
-		"text": text(r.msg), "time": r.ts, "sender": r.sender, "edited": r.edited,
+		"text": a.shownText(r.msg), "time": r.ts, "sender": r.sender, "edited": r.edited,
 		"reactions": a.store.reactions(r.chat, r.id, func(s string) bool { return a.isMe(s) })}
 	if md := mediaOf(r); md != nil {
 		a.addPaths(md)
@@ -154,7 +201,14 @@ func (a *app) msgEvent(r msgRow) map[string]any {
 	if c := replyOf(r.msg); c != nil {
 		ev["reply_to"] = c.GetStanzaID()
 		if q := c.GetQuotedMessage(); q != nil {
-			ev["quote"] = text(q)
+			ids := mentionsOf(q)
+			if len(ids) == 0 {
+				// a quote often comes without who it mentions
+				if o, ok := a.store.getMsg(r.chat, c.GetStanzaID()); ok {
+					ids = mentionsOf(o.msg)
+				}
+			}
+			ev["quote"], _ = a.named(text(q), ids)
 		}
 	}
 	return ev
@@ -177,7 +231,7 @@ func (a *app) emitChat(jid string) {
 	if rows := a.shown(jid, "", 1); len(rows) > 0 {
 		m := rows[0]
 		e := a.msgEvent(m)
-		ev["last"] = map[string]any{"id": m.id, "from": e["from"], "text": lastText(m), "time": m.ts, "mine": m.fromMe}
+		ev["last"] = map[string]any{"id": m.id, "from": e["from"], "text": a.lastText(m), "time": m.ts, "mine": m.fromMe}
 	}
 	emit(ev)
 }
@@ -214,8 +268,8 @@ func (a *app) shown(chat, before string, limit int) []msgRow {
 }
 
 // The chat list's one line for a message.
-func lastText(m msgRow) string {
-	t := text(m.msg)
+func (a *app) lastText(m msgRow) string {
+	t := a.shownText(m.msg)
 	if t != "" {
 		return t
 	}
@@ -564,7 +618,7 @@ func (a *app) cmdSearch(chat, query string, limit int, id string) {
 	}
 	q := strings.ToLower(query)
 	rows, err := a.store.search(chat, limit, func(r msgRow) bool {
-		in := text(r.msg)
+		in := a.shownText(r.msg)
 		for _, o := range pollOf(r.msg).GetOptions() {
 			in += "\n" + o.GetOptionName()
 		}
@@ -859,6 +913,9 @@ func (a *app) cmdEdit(chat, id, txt string) {
 		emitErr("can't change that message")
 		return
 	}
+	// the names shown for its mentions, back to WhatsApp's numbers
+	_, ms := a.named(text(r.msg), mentionsOf(r.msg))
+	txt, jids := withMentions(txt, ms)
 	var content *waE2E.Message
 	if kindOf(r.msg) != "" || unwrap(r.msg).GetDocumentMessage() != nil {
 		content = proto.Clone(unwrap(r.msg)).(*waE2E.Message)
@@ -866,6 +923,8 @@ func (a *app) cmdEdit(chat, id, txt string) {
 			emitErr("this message can't be changed")
 			return
 		}
+	} else if len(jids) > 0 {
+		content = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(txt), ContextInfo: &waE2E.ContextInfo{MentionedJID: jids}}}
 	} else {
 		content = &waE2E.Message{Conversation: proto.String(txt)}
 	}

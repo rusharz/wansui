@@ -298,3 +298,31 @@ test "blurred text keeps its width" {
     assert veil("hi 日本 👍", true) == "░░ ░░░░ ░░"
     assert veil("hi", false) == "hi"
 }
+
+/// Eight by eight pixels.
+priv const SMALL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAF0lEQVR4nGP4z8CAFWEXJU+CqoZhlwAA6TA/wcv07EsAAAAASUVORK5CYII="
+
+/// How many cells show a part of a picture.
+priv fn picture_cells_seen(mut a: App) -> u64 needs { std.sys.Env } {
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 100, 40)
+    a.draw(mut u.grid)
+    let n: u64 = 0
+    for y in 0..40u64 { for x in 0..100u64 { if terminal.cell_text(u.grid, x, y) == "▀" { n += 1 } } }
+    n
+}
+
+test "a picked picture is shown whole" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        std.sys.Fs.write("/small.png", std.enc.base64_decode_vec(std.bytes.of_str(SMALL_PNG), .Standard)?)?
+        let a = opened()
+        a.album.cell_w = 1
+        a.album.cell_h = 2
+        hear(mut a, [r#"{"ev":"message","chat":"b@s.whatsapp.net","id":"m4","from":"Budi","mine":false,"text":"look","time":1700000300,"media":{"kind":"photo","file":"f","path":"/small.png","w":8,"h":8}}"#])
+        let _ = picture_cells_seen(mut a)
+        assert a.album.load()
+        assert picture_cells_seen(mut a) == 32
+        a.focus = .Chat
+        a.picked = "m4"
+        assert picture_cells_seen(mut a) == 32
+    }
+}

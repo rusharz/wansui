@@ -19,7 +19,7 @@ The people and chats in the picture are made up.
 It builds two programs and puts them in `~/.local/bin` (or in `$BIN`). It needs Blood, Clang 16+ and Go.
 
 - **wansui** is all of the app, in Blood.
-- **uc-whatsapp**, in `helper/`, is underchat's own helper, unchanged. It does WhatsApp's encryption
+- **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions. It does WhatsApp's encryption
   and protocol, through the Go library [whatsmeow](https://github.com/tulir/whatsmeow).
 
 wansui looks for the helper in `$WANSUI_HELPER`, then beside itself, then in the `PATH`.
