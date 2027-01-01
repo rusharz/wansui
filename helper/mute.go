@@ -48,6 +48,11 @@ func (a *app) cmdMute(chat string, on bool) {
 		emitErr("can't mute that chat")
 		return
 	}
+	// First, as it may bring the settings read below.
+	if err := a.needState(cli, appstate.WAPatchRegularHigh); err != nil {
+		emitErr("not changed: %v", err)
+		return
+	}
 	ctx, cancel := ctx15()
 	defer cancel()
 	all := []types.JID{j}

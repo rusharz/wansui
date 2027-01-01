@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
@@ -104,6 +105,10 @@ type app struct {
 	watched   map[string]bool
 	online    bool
 	presences int
+	// by collection of settings: when the phone was asked for its copy, and
+	// what is closed at the next whole sync
+	askedPhone map[appstate.WAPatchName]time.Time
+	syncs      map[appstate.WAPatchName]chan struct{}
 }
 
 func (a *app) dbPath() string { return filepath.Join(a.dir, "wa.db") }
@@ -170,7 +175,10 @@ func (a *app) handle(evt any) {
 		if a.isMe(a.canon(e.JID).String()) {
 			go a.goOnline()
 		}
+	case *events.AppStateSyncError:
+		go a.onStateError(e.Name, e.Error)
 	case *events.AppStateSyncComplete:
+		a.onStateSynced(e.Name)
 		// our name arrives with the app state after linking
 		a.mu.Lock()
 		online := a.online
@@ -370,7 +378,7 @@ func main() {
 	}
 	a := &app{dir: dir, log: errLog{mod: "uc-whatsapp", mu: &sync.Mutex{}},
 		asked: map[string]bool{}, requested: map[string]string{}, fetching: map[string]bool{}, noPicture: map[string]bool{},
-		watched: map[string]bool{}}
+		watched: map[string]bool{}, askedPhone: map[appstate.WAPatchName]time.Time{}, syncs: map[appstate.WAPatchName]chan struct{}{}}
 	st, err := openDB(dir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "chat store:", err)
