@@ -1,0 +1,76 @@
+namespace wansui
+
+priv const CHATS: [str; 3] = [
+    r#"{"ev":"auth","state":"ready","name":"Ana","id":"1@s.whatsapp.net"}"#
+    r#"{"ev":"chat","id":"b@s.whatsapp.net","title":"Budi","order":5,"unread":0}"#
+    r#"{"ev":"chat","id":"g@g.us","title":"Family","order":9,"unread":2}"#
+]
+
+priv fn with_chats() -> App needs { std.sys.Clock } {
+    let a = App { now: 1000, wall: 1_800_000_000 }
+    for l in CHATS { a.hear(read_event(std.bytes.of_str(l))) }
+    a
+}
+
+test "m mutes the picked chat, and again lets it notify" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = with_chats()
+        a.pick(0)
+        for (on, mark) in [("true", true), ("false", false)] {
+            a.out = []
+            a.key('m', 0)
+            assert a.out == (["{\"cmd\":\"mute\",\"chat\":\"g@g.us\",\"on\":$on}\n"])
+            // Only WhatsApp's answer changes it.
+            assert a.is_muted("g@g.us") != mark
+            a.hear(read_event(std.bytes.of_str("{\"ev\":\"muted\",\"chat\":\"g@g.us\",\"on\":$on}")))
+            assert a.is_muted("g@g.us") == mark
+            assert !a.is_muted("b@s.whatsapp.net")
+        }
+        // In the open chat too, but not while writing.
+        a.pick(1)
+        a.key(terminal.KEY_ENTER, 0)
+        a.out = []
+        a.key('m', 0)
+        assert a.out.any { l => l.contains("\"cmd\":\"mute\",\"chat\":\"b@s.whatsapp.net\",\"on\":true") }
+        a.focus = .Input
+        a.out = []
+        a.key('m', 0)
+        assert a.out.is_empty() && a.draft.text == "m"
+    }
+}
+
+test "nothing is asked without a connection or a chat" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = with_chats()
+        let m = Marks {}
+        m.archived.insert("g@g.us")
+        a.mark(move m)
+        a.row = "archive"
+        a.out = []
+        a.key('m', 0)
+        assert a.out.is_empty()
+        a.pick(1)
+        a.online = false
+        a.key('m', 0)
+        assert a.out.is_empty()
+        assert a.note == "not connected yet"
+    }
+}
+
+test "what the phone muted is shown until its time" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = with_chats()
+        let m = Marks {}
+        m.muted.insert("g@g.us", 1_800_000_100)
+        m.muted.insert("b@s.whatsapp.net", -1)
+        a.mark(move m)
+        for (wall, bells) in [(1_800_000_000i64, 2u64), (1_800_000_100, 1)] {
+            a.wall = wall
+            let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 120, 30)
+            a.draw(mut u.grid)
+            let n: u64 = 0
+            for y in 0..28u64 { for x in 0..34u64 { if terminal.cell_text(u.grid, x, y) == "🔕" { n += 1 } } }
+            assert n == bells
+        }
+    }
+}

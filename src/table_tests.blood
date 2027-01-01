@@ -35,3 +35,17 @@ test "a broken database is refused or misread, never a crash" {
     }
     assert good < 1650
 }
+
+/// Also written by SQLite: chats muted for good (-1), until a time, and not at all.
+priv const MUTED: str = "Cw70ySxJVUjLL8pNLFEwZmBiYGRkcFBQYGAAMhkYmBkQgBGIWdD4hAATg97cGbyMP4CMiQwMExlXEtTRJMrILm5tzdjsWJKYlJNanpFYUpybml8enwxkxRenlpRk5qUX4xBmcg5ydQxxVQhxdPJxVcChSEEjv7QoPiszRSHENSJERwEsieDmlpakpsSX5pVk5ig4ebp7+oUo+PkDcaiPj4KLq5tjqE+IgoGOQkFmXl5qioKTv7+Pq6MfppK0xJziVB2FxKLkjMwyIhQGBHn6OgZFKni7RsIdiHCbpqYvE5t4ojUjQ2ZeSmpFcWEOMNbiE0tL8sH8eBxejTfEIQGKVw5QcPMCMSvjYgbG94y3GU8zbgUyR8HgAgKsbIKSTBwcuammDul6pcX/roiwAEVYQSImYBEGhi9t4Qx8zEBRDpCoMVhUiAnIZwHxjcD8bM9LKfyMQDFGkJghWOw/Fzj+dzMwfmZ8ynid8SSQOQqGBuBlAUYlLFGwQnmQBMEC5UESAjOUB0kGTDxAHicsAQAA"
+
+test "until when a chat is muted is read, also when it is for good" {
+    let b = std.compress.deflate.inflate(std.enc.base64_decode_vec(std.bytes.of_str(MUTED), .Standard)?, std.compress.deflate.Options.default())?
+    let m = read_marks(b) ?? Marks {}
+    assert m.muted.lookup("1@g.us") == .Some(-1)
+    assert m.muted.lookup("2@g.us") == .Some(1_800_000_100)
+    assert m.muted.lookup("3@g.us") is .None
+    assert m.muted.lookup("4@g.us") == .Some(4_102_444_800)
+    assert m.muted.lookup("5@g.us") == .Some(-300)
+    assert m.pinned.len() == 0
+}

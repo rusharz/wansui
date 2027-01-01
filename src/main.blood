@@ -86,6 +86,7 @@ priv fn chat(helper: str, root: str, link: str) needs {
         if graphics != a.album.graphics { a.album.graphics = graphics; dirty = true }
         if dirty {
             a.today = today()
+            a.wall = std.time.wall_ns() / 1_000_000_000
             a.draw(mut u.grid)
             let pixels = gallery.sync(a.album)
             if pixels.len() > 0 && !h.write(pixels) { break }

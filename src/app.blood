@@ -159,6 +159,8 @@ pub struct App {
     pub layout: u64 = 0
     pub now: u64 = 0
     pub today: i64 = 0
+    /// Unix seconds.
+    pub wall: i64 = 0
     pub next_id: u64 = 1
     pub out: Vec<str> = []
     pub jobs: Vec<Job> = []
@@ -166,6 +168,8 @@ pub struct App {
     pub help_top: u64 = 0
     /// What the phone pinned and archived; nothing until it is known.
     pub marks: Option<Marks> = .None
+    /// Until when chats are muted, as in `Marks`.
+    pub muted: Map<str, i64> = []
     /// Whether the list shows the archived chats.
     pub in_archive: bool = false
     pub album: Album = Album {}
@@ -237,6 +241,10 @@ pub fn App.hear(mut a: App, move e: Event) {
         .FindDone { answers, note } => if answers == a.find_id { a.found_note = note } else if answers == a.link_id { a.link_id = ""; a.say(if note.is_empty() { "WhatsApp did not find that number" } else { note }) }
         .Invited { invite, chat, answers } => if answers == a.link_id { a.hear_invite(invite, chat) }
         .Joined { chat, answers } => if answers == a.link_id { if chat.is_empty() { a.link_id = ""; a.say("asked to join; an admin has to let you in") } else { a.arrive(chat, "") } }
+        .Muted { chat, on } => {
+            if on { a.muted.insert(chat.clone(), -1) } else { let _ = a.muted.remove(chat) }
+            a.say(if !on { "it notifies again" } else if chat.ends_with("@g.us") { "muted, but for @mentions of you and answers to you" } else { "muted" })
+        }
         .Other => ()
     }
 }
@@ -550,11 +558,30 @@ pub fn App.row_at(a: App, rows: Vec<Row>) -> u64 { rows.find_index({ r => a.row_
 pub fn App.is_archived(a: App, id: str) -> bool { if a.marks is .Some(m) { m.archived.contains(id) } else { false } }
 pub fn App.is_pinned(a: App, id: str) -> bool { if a.marks is .Some(m) { m.pinned.contains(id) } else { false } }
 
+pub fn App.is_muted(a: App, id: str) -> bool { let until = a.muted.lookup(id) ?? 0; until < 0 || until > a.wall }
+
+/// Mutes the picked or open chat for good, or lets it notify again.
+pub fn App.mute(mut a: App) {
+    let id = a.open.clone()
+    if a.focus == .List {
+        let rows = a.rows()
+        if rows.is_empty() || rows[a.row_at(rows)].kind != .Chat { a.say("pick a chat to mute"); return }
+        id = a.row_key(rows[a.row_at(rows)])
+    }
+    let i = a.chat(id) ?? return
+    if a.chats[i].channel { a.say("a channel can't be muted here"); return }
+    if !a.online { a.say("not connected yet"); return }
+    let on = !a.is_muted(id)
+    a.say(if on { "muting…" } else { "unmuting…" })
+    a.tell(Command.new("mute").with("chat", id).flag("on", on))
+}
+
 /// A chat's place in the list, higher first; 0 is not in it. The helper gives 0 for a chat that was
 /// archived when it was linked, for good; its newest message places it once the phone's word is known.
 priv fn App.place_of(a: App, i: u64) -> i64 { if a.chats[i].order > 0 || a.marks is .None { a.chats[i].order } else { a.chats[i].last_time } }
 
 pub fn App.mark(mut a: App, move m: Marks) {
+    a.muted = m.muted.clone()
     a.marks = .Some(m)
     if a.in_archive && a.rows().is_empty() { a.leave_archive() }
 }

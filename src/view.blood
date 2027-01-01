@@ -283,7 +283,9 @@ priv fn App.draw_row(mut a: App, mut g: terminal.Grid, r: Rect, row: Row, on: bo
     let time = if c.last_when.day > 0 { c.last_when.short(a.today) } else { "" }
     put_right(mut g, r.x + r.w, r.y, time, ink(DIM, false, bg))
     let used = wide(time) + 1
-    if c.unread > 0 { let s = "● ${c.unread}"; put_right(mut g, less(r.x + r.w, used + 1), r.y, s, ink(ACCENT, false, bg)); used += wide(s) + 2 }
+    let muted = a.is_muted(c.id)
+    if c.unread > 0 { let s = "● ${c.unread}"; put_right(mut g, less(r.x + r.w, used + 1), r.y, s, ink(if muted { DIM } else { ACCENT }, false, bg)); used += wide(s) + 2 }
+    if muted { put_right(mut g, less(r.x + r.w, used + 1), r.y, "🔕", ink(DIM, false, bg)); used += 4 }
     put_fit(mut g, x, r.y, less(w, used), veil(c.title, no_name), ink(PLAIN, true, bg))
     let doing = a.doing_in(c.id)
     if !doing.is_empty() { put_fit(mut g, x, r.y + 1, w, veil(doing, no_name), ink(GREEN, false, bg)); return }
@@ -516,6 +518,7 @@ priv fn App.draw_info(mut a: App, mut g: terminal.Grid, r: Rect) {
     let state = a.state_of(c)
     if !state.is_empty() { put_fit(mut g, r.x, y, r.w, state, ink(if state == "online" { GREEN } else { DIM })); y += 1 }
     if c.unread > 0 { put(mut g, r.x, y, r.w, "${c.unread} unread", ink(DIM)); y += 1 }
+    if a.is_muted(c.id) { put(mut g, r.x, y, r.w, "🔕 muted", ink(DIM)); y += 1 }
     y += 1
     for l in wrapped(c.about, r.w) { if y >= r.y + r.h { break }; put(mut g, r.x, y, r.w, l, ink(DIM)); y += 1 }
 }
@@ -550,13 +553,13 @@ priv fn panel(mut g: terminal.Grid, w: u64, h: u64) -> Rect {
     Rect { x: r.x + 2, y: r.y + 1, w: less(cols, 4), h: less(rows, 2) }
 }
 
-priv const KEYS: [(str, str); 45] = [
+priv const KEYS: [(str, str); 47] = [
     ("", "List"), ("enter, l", "open the chat"), ("i", "open and write"), ("↑↓, j k", "move"), ("g / G", "first / last chat"), ("esc, h", "out of the archived chats"), ("/", "search chats, people, messages and files")
-    ("", "  a whole phone number, then enter: who has it"), ("n", "notifications: words, name only, off"), ("b", "blur the list: messages, names and photos too, off"), ("Q", "log out of WhatsApp"), ("q", "quit")
+    ("", "  a whole phone number, then enter: who has it"), ("n", "notifications: words, name only, off"), ("m", "mute the chat, or let it notify again"), ("b", "blur the list: messages, names and photos too, off"), ("Q", "log out of WhatsApp"), ("q", "quit")
     ("", ""), ("", "Open chat"), ("i, enter", "write; alt-enter starts a new line"), ("@", "mention someone in a group"), ("↑↓, j k", "pick a message"), ("r", "answer it"), ("e, +", "react, 👍")
     ("E, D", "change, delete a message"), ("y, L", "copy it, open its link"), ("t", "go to the message it answers"), ("enter, o", "show its picture, play its sound or video"), ("O", "open it in another program")
     ("f, ctrl-v", "send a file, the clipboard's picture"), ("/, n N", "search this chat, older / newer match"), ("u", "the first new message"), ("pgup/pgdn", "scroll; older messages load"), ("end", "the newest messages")
-    ("R", "load the messages again"), ("w", "with the list and info, or alone"), ("esc, h, q", "back to the list")
+    ("R", "load the messages again"), ("m", "mute this chat, or let it notify again"), ("w", "with the list and info, or alone"), ("esc, h, q", "back to the list")
     ("", ""), ("", "Writing"), ("enter", "send"), ("alt-enter, ctrl-j", "a new line"), ("ctrl-w, ctrl-u", "delete a word, everything"), ("esc", "stop; the text stays")
     ("", ""), ("", "Mouse"), ("click", "pick; again opens"), ("a quote", "goes to the message"), ("a reaction", "adds or takes back yours"), ("wheel", "scroll"), ("right click", "back to the list")
 ]

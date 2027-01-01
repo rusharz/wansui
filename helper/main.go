@@ -464,6 +464,8 @@ func main() {
 			go a.cmdInvite(c.Code, c.ID)
 		case "join":
 			go a.cmdJoin(c.Code, c.ID)
+		case "mute":
+			go a.cmdMute(c.Chat, c.On == nil || *c.On)
 		case "members":
 			go a.cmdMembers(c.Chat, c.Query)
 		case "stickers", "sticker_set", "custom_emoji":
