@@ -49,12 +49,13 @@ priv fn work(mut a: App, mut p: Player, mut h: terminal.Host, saved: str, settin
 }
 
 /// Runs until the user quits. It sleeps in the kernel while nothing happens.
-priv fn chat(helper: str, root: str) needs {
+priv fn chat(helper: str, root: str, link: str) needs {
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
 } {
     let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
     let l = Link.new(helper, std.path.join(root, "whatsapp"), std.path.join(root, "helper.log"), ep)
+    let door = Door.open(std.path.join(root, "door"), ep)
     let h = terminal.Host.open()
     let size = h.size()
     let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, std.num.max(size.ws_col, 1), std.num.max(size.ws_row, 1))
@@ -62,6 +63,7 @@ priv fn chat(helper: str, root: str) needs {
     let a = App { now: now_ms(), today: today() }
     a.read_settings(std.sys.Fs.read_text(settings) ?? "")
     a.album.measure(size)
+    a.wanted = link.clone()
     let p = Player.new()
     let gallery = Gallery {}
     let ch = terminal.WakeChannel.open()
@@ -122,6 +124,7 @@ priv fn chat(helper: str, root: str) needs {
                 if to_input(e, u) is .Some(i) { a.handle(i); dirty = true }
             }
         }
+        for s in door.take(mut buf) { a.follow(s); dirty = true }
         if l.is_up() {
             if l.read(a.now, mut buf) is .Some(lines) { for s in lines { a.hear(read_event(s)); dirty = true } }
             else { a.helper_gone(); a.say("the WhatsApp helper ended; starting it again (see $root/helper.log)"); dirty = true }
@@ -129,6 +132,7 @@ priv fn chat(helper: str, root: str) needs {
     }
     let _ = h.write(gallery.clear())
     p.close()
+    door.close()
     ch.close()
     let _ = h.close()
     // After the terminal is given back, as this may take a moment.
@@ -137,34 +141,75 @@ priv fn chat(helper: str, root: str) needs {
 
 priv const USAGE: str = "wansui: WhatsApp in the terminal
 
-  wansui            start
-  wansui --help     this text
-  wansui --version  the version
+  wansui             start
+  wansui LINK        open a WhatsApp link: a group's invite (https://chat.whatsapp.com/...) or a
+                     person's number (https://wa.me/...), in the wansui that runs if there is one
+  wansui --open LINK the same for the desktop: starts in a new terminal window
+  wansui --help      this text
+  wansui --version   the version
 
 It needs the uc-whatsapp helper: beside this program, in the PATH, or named by WANSUI_HELPER.
 "
 
-fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    if std.sys.Env.arg(0) is .Some(arg) {
-        let known = arg == "--help" || arg == "-h" || arg == "--version"
-        let _ = try std.sys.Stdio.write_out(if arg == "--version" { "wansui 0.1.0\n" } else { USAGE })
-        return if known { 0 } else { 2 }
+/// Takes the lock that only one wansui can have.
+priv fn take_lock(root: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let .Ok(lock) = try std.sys.Fs.open(std.path.join(root, "lock"), .ReadWriteCreate) else { return .Err("can't write in $root") }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        let _ = try std.sys.Fs.close(move lock)
+        return .Err("it already runs in another terminal")
     }
-    let .Some(helper) = find_helper() else { std.sys.Stdio.eprintln("wansui: the uc-whatsapp helper was not found (see the README, or set WANSUI_HELPER)"); return 1 }
+    .Ok(lock)
+}
+
+/// Opens a link, for the browser: there is no terminal to say anything in.
+priv fn open_outside_terminal(root: str, link: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match take_lock(root) {
+        // One that runs would have taken the link, unless it is from before there were links.
+        .Err(why) => { notify("The link was not opened", "wansui: $why. Quit it and start it again."); return 1 }
+        .Ok(lock) => { let _ = try std.sys.Fs.close(move lock) }
+    }
+    let me = std.sys.Process.self_path() ?? "wansui"
+    let .Some(argv) = in_terminal([me, link.clone()]) else { notify("The link was not opened", "wansui found no terminal; set TERMINAL to yours."); return 1 }
+    launch(argv)
+    0
+}
+
+fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let link = ""
+    let outside = false
+    if std.sys.Env.arg(0) is .Some(arg) {
+        outside = arg == "--open"
+        link = if outside { std.sys.Env.arg(1) ?? "" } else { arg }
+        if wanted(link) is .None {
+            if outside { notify("The link was not opened", "wansui opens invites to groups and links to a number."); return 2 }
+            if arg.contains("://") { std.sys.Stdio.eprintln("wansui: this link can't be opened, only invites to groups and links to a number"); return 2 }
+            let known = arg == "--help" || arg == "-h" || arg == "--version"
+            let _ = try std.sys.Stdio.write_out(if arg == "--version" { "wansui 0.1.0\n" } else { USAGE })
+            return if known { 0 } else { 2 }
+        }
+    }
     let home = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".local/share")
     let root = std.path.join(home, "wansui")
+    if !link.is_empty() {
+        let taken = provide { std.os.Libc } { hand_over(std.path.join(root, "door"), link) }
+        if taken {
+            if !outside { let _ = try std.sys.Stdio.write_out("opened in the wansui that runs\n") }
+            return 0
+        }
+    }
     let _ = try std.sys.Fs.make_dir_all(home)
     // Only for the user: the session in it is the login.
     let _ = try std.sys.Fs.create_dir_mode(root, 0o700)
     for d in ["whatsapp", "pasted"] { let _ = try std.sys.Fs.create_dir_mode(std.path.join(root, d), 0o700) }
-    let .Ok(lock) = try std.sys.Fs.open(std.path.join(root, "lock"), .ReadWriteCreate) else { std.sys.Stdio.eprintln("wansui: can't write in $root"); return 1 }
+    if outside { return open_outside_terminal(root, link) }
+    let .Some(helper) = find_helper() else { std.sys.Stdio.eprintln("wansui: the uc-whatsapp helper was not found (see the README, or set WANSUI_HELPER)"); return 1 }
     // Two at once would break the session's keys.
-    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
-        std.sys.Stdio.eprintln("wansui: it already runs in another terminal")
-        let _ = try std.sys.Fs.close(move lock)
-        return 1
+    match take_lock(root) {
+        .Err(why) => { std.sys.Stdio.eprintln("wansui: $why"); 1 }
+        .Ok(lock) => {
+            provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys } { chat(helper, root, link) }
+            let _ = try std.sys.Fs.close(move lock)
+            0
+        }
     }
-    provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.os.EpollSys } { chat(helper, root) }
-    let _ = try std.sys.Fs.close(move lock)
-    0
 }

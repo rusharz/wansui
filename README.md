@@ -20,8 +20,8 @@ The people and chats in the picture are made up.
 It builds two programs and puts them in `~/.local/bin` (or in `$BIN`). It needs Blood, Clang 16+ and Go.
 
 - **wansui** is all of the app, in Blood.
-- **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions and
-  to give stickers their sound. It does WhatsApp's encryption
+- **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions,
+  to give stickers their sound and to join groups by link. It does WhatsApp's encryption
   and protocol, through the Go library [whatsmeow](https://github.com/tulir/whatsmeow).
 
 wansui looks for the helper in `$WANSUI_HELPER`, then beside itself, then in the `PATH`.
@@ -31,6 +31,19 @@ WhatsApp does not support other clients, and may block accounts that use them.
 
 Optional: `mpv` for sound and video, `wl-clipboard` or `xclip` to paste pictures, `notify-send` and
 `xdg-open`.
+
+## Links from the browser
+
+WhatsApp's pages (`https://chat.whatsapp.com/...`, `https://wa.me/...`) have a button that opens the app.
+`./install.sh` makes wansui that app, unless another one is already; then it prints the command that
+changes it. The link opens in the wansui that runs, or else in a new terminal window: `$TERMINAL` if it
+is set, or the first one found.
+
+- An invite to a group shows its name and members, and asks before joining.
+- A link to a number opens the chat. Words that come with it are put in the input line, not sent.
+
+`wansui LINK` does the same from a shell, and `L` on a message with such a link opens it here.
+Links to channels, and the short `wa.me/message` and `wa.me/qr` ones, can't be opened.
 
 ## Memory
 
@@ -77,6 +90,7 @@ With `FAKE_DEMO=1` too, it has the chats of the screenshot.
 | `app` `keys` `draft` | the state and what changes it. They only ask for outside work. |
 | `talk` `view` `pictures` `moving` `qr` | drawing |
 | `phone` `table` | pinned and archived chats, read from a copy of the helper's database |
+| `visit` | WhatsApp's links, and the way from a later wansui to the one that runs |
 | `link` `desktop` `main` | the helper process, the desktop, the loop |
 
 ## Licence

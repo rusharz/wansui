@@ -29,6 +29,10 @@ pub enum Event {
     Sent(str)
     Found { found: Found, answers: str }
     FindDone { answers: str, note: str }
+    /// What a link invites to; `chat` is set for one who is in the group already.
+    Invited { invite: Invite, chat: str, answers: str }
+    /// `chat` is empty while an admin has to agree.
+    Joined { chat: str, answers: str }
     Other
 }
 
@@ -154,6 +158,8 @@ pub fn read_event(line: [u8]) -> Event needs { std.sys.Clock } {
         "sent" => .Sent(answers)
         "found" => .Found { found: Found { kind: text_at(v, "kind"), chat, title: shown_at(v, "title"), sub: shown_at(v, "sub") }, answers }
         "find_done" => .FindDone { answers, note: shown_at(v, "note") }
+        "invite" => .Invited { invite: Invite { code: text_at(v, "code"), title: shown_at(v, "title").replace("\n", " "), about: shown_at(v, "about"), members: count_at(v, "members"), asks: flag_at(v, "asks") }, chat, answers }
+        "joined" => .Joined { chat, answers }
         _ => .Other
     }
 }

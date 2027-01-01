@@ -157,8 +157,8 @@ test "every screen draws at every size" {
         let link = "2@abcdefgh"
         for (cols, rows) in [(10u16, 4u16), (20, 8), (45, 20), (80, 24), (130, 40), (300, 90)] {
             let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, cols, rows)
-            for over in 0..5u64 {
-                a.over = match over { 0 => .None, 1 => .Help, 2 => .React(1), 3 => .Delete("m1"), _ => .Logout }
+            for over in 0..6u64 {
+                a.over = match over { 0 => .None, 1 => .Help, 2 => .React(1), 3 => .Delete("m1"), 4 => .Logout, _ => .Join(Invite { code: "c", title: "Readers", about: "one\ntwo\nthree\nfour\nfive\nsix", members: 3, asks: true }) }
                 for focus in 0..3u64 { a.focus = match focus { 0 => .List, 1 => .Chat, _ => .Input }; a.draw(mut u.grid) }
             }
             a.over = .None

@@ -11,7 +11,7 @@ priv fn run(argv: Vec<str>, wait_ns: u64) -> Option<std.sys.Output> needs { std.
 }
 
 /// Starts a program on its own; it outlives this one.
-priv fn launch(argv: Vec<str>) needs { std.sys.Process } {
+pub fn launch(argv: Vec<str>) needs { std.sys.Process } {
     let all: Vec<str> = ["sh", "-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh"]
     for a in argv { all.push(a.clone()) }
     let _ = run(all, 3_000_000_000)

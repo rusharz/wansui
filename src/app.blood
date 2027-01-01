@@ -25,6 +25,8 @@ pub enum Over {
     Delete(str)
     Logout
     Links(Vec<str>)
+    /// Whether to join the group that a link invites to.
+    Join(Invite)
     /// A message's picture, over the whole screen.
     Picture(str)
 }
@@ -167,6 +169,11 @@ pub struct App {
     /// Whether the list shows the archived chats.
     pub in_archive: bool = false
     pub album: Album = Album {}
+    /// A WhatsApp link to follow once WhatsApp is connected.
+    pub wanted: str = ""
+    /// The question to the helper about the link that is followed, and the words to write there.
+    pub link_id: str = ""
+    pub link_text: str = ""
 }
 
 pub fn App.say(mut a: App, s: str) { a.note = s.clone(); a.note_until = a.now + 8000 }
@@ -177,7 +184,7 @@ pub fn App.chat(a: App, id: str) -> Option<u64> { a.chats.find_index { c => c.id
 pub fn App.current(a: App) -> Option<u64> { if a.open.is_empty() { .None } else { a.chat(a.open) } }
 
 /// The chat with this id, made if it is not here yet.
-priv fn App.chat_or_new(mut a: App, id: str) -> u64 {
+pub fn App.chat_or_new(mut a: App, id: str) -> u64 {
     if a.chat(id) is .Some(i) { return i }
     a.chats.push(Chat { id: id.clone(), title: id.clone() })
     a.chats.len() - 1
@@ -195,6 +202,7 @@ pub fn App.hear(mut a: App, move e: Event) {
             a.my_name = if name.is_empty() { "Me" } else { name }
             a.me = id
             a.screen = .Main
+            if !a.wanted.is_empty() { let link = a.wanted.clone(); a.follow(link) }
         }
         .LoggedOut => {
             let (now, today, notify, blur, layout, window) = (a.now, a.today, a.notify, a.blur, a.layout, a.window)
@@ -225,8 +233,10 @@ pub fn App.hear(mut a: App, move e: Event) {
         }
         .Members { chat, query, people } => if chat == a.open && query == a.suggest_for { a.suggested = people; a.suggest_at = 0 }
         .Sent(id) => { a.outgoing.retain { o => o.id != id }; if a.note == BUSY { a.note = "" } }
-        .Found { found, answers } => if answers == a.find_id { a.found.push(found) }
-        .FindDone { answers, note } => if answers == a.find_id { a.found_note = note }
+        .Found { found, answers } => if answers == a.find_id { a.found.push(found) } else if answers == a.link_id { a.arrive(found.chat, found.title) }
+        .FindDone { answers, note } => if answers == a.find_id { a.found_note = note } else if answers == a.link_id { a.link_id = ""; a.say(if note.is_empty() { "WhatsApp did not find that number" } else { note }) }
+        .Invited { invite, chat, answers } => if answers == a.link_id { a.hear_invite(invite, chat) }
+        .Joined { chat, answers } => if answers == a.link_id { if chat.is_empty() { a.link_id = ""; a.say("asked to join; an admin has to let you in") } else { a.arrive(chat, "") } }
         .Other => ()
     }
 }

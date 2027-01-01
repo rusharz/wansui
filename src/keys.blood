@@ -211,7 +211,8 @@ priv fn App.over_key(mut a: App, code: u32) {
             a.tell(Command.new("delete").with("chat", chat).with("message", id))
         }
         .Logout => { a.over = .None; if code == 'y' { a.tell(Command.new("logout")); a.say("logging out…") } }
-        .Links(urls) => { a.over = .None; if code >= '1' && code <= '9' { if urls.get_cloned((code - '1').to_u64()) is .Some(u) { a.jobs.push(.Open(u)) } } }
+        .Links(urls) => { a.over = .None; if code >= '1' && code <= '9' { if urls.get_cloned((code - '1').to_u64()) is .Some(u) { a.visit(u) } } }
+        .Join(v) => { a.over = .None; if code == 'y' { a.join(v.code) } }
         .Picture(id) => match named(code) {
             .Left | .Up | .Char('h') | .Char('k') => a.next_picture(id, true)
             .Right | .Down | .Char('l') | .Char('j') => a.next_picture(id, false)
@@ -364,7 +365,7 @@ pub fn links(s: str) -> Vec<str> {
 priv fn App.open_link(mut a: App) {
     let .Some(m) = a.message() else { return }
     let urls = links(m.text)
-    if urls.is_empty() { a.say("no link in this message") } else if urls.len() == 1 { a.jobs.push(.Open(urls[0].clone())) } else { a.over = .Links(urls) }
+    if urls.is_empty() { a.say("no link in this message") } else if urls.len() == 1 { a.visit(urls[0]) } else { a.over = .Links(urls) }
 }
 
 pub fn App.react(mut a: App, emoji: str) { if a.message() is .Some(m) { a.react_to(m.id, emoji) } }
