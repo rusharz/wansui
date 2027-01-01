@@ -1,0 +1,114 @@
+namespace wansui
+
+priv fn told(link: str) -> str {
+    match wanted(link) {
+        .Some(.Group(code)) => "group $code"
+        .Some(.Person { phone, text }) => "person $phone [$text]"
+        .None => "-"
+    }
+}
+
+test "WhatsApp's links are told apart, and others left alone" {
+    for (link, what) in [
+        ("https://chat.whatsapp.com/J09KjwpGDIL2Zpw6MwoEBw?s=cl&p=a&iam=2", "group J09KjwpGDIL2Zpw6MwoEBw")
+        ("whatsapp://chat/?code=J09KjwpGDIL2Zpw6MwoEBw", "group J09KjwpGDIL2Zpw6MwoEBw")
+        ("whatsapp://chat?code=J09KjwpGDIL2Zpw6MwoEBw", "group J09KjwpGDIL2Zpw6MwoEBw")
+        ("https://web.whatsapp.com/accept?code=J09KjwpGDIL2Zpw6MwoEBw&utm_campaign=wa_chat_v2", "group J09KjwpGDIL2Zpw6MwoEBw")
+        ("HTTPS://Chat.WhatsApp.com/invite/J09KjwpGDIL2Zpw6MwoEBw/", "group J09KjwpGDIL2Zpw6MwoEBw")
+        ("whatsapp://send/?phone=15550100001&text=hi+there%21%0A%F0%9F%91%8D", "person 15550100001 [hi there!\n👍]")
+        ("https://wa.me/15550100001", "person 15550100001 []")
+        ("https://api.whatsapp.com/send?phone=%2B1%20555-010-0001", "person 15550100001 []")
+        ("https://wa.me/15550100001?text=%1B%5B31mred", "person 15550100001 [red]")
+        ("https://wa.me/15550100001?text=%FF", "person 15550100001 []")
+        ("https://chat.whatsapp.com/", "-"), ("https://chat.whatsapp.com/a\"b}12345678", "-"), ("whatsapp://", "-"), ("whatsapp://send?text=hi", "-")
+        ("https://wa.me/qr/ABCDEFGHIJ", "-"), ("https://whatsapp.com/channel/0029Va0000", "-"), ("https://example.com/chat.whatsapp.com/J09KjwpGDIL2Zpw6MwoEBw", "-")
+        ("https://chat.whatsapp.com.example.com/J09KjwpGDIL2Zpw6MwoEBw", "-"), ("file:///etc/passwd", "-"), ("--help", "-"), ("", "-")
+    ] { assert told(link) == what }
+}
+
+priv fn tell_app(mut a: App, line: str) needs { std.sys.Clock } { a.hear(read_event(std.bytes.of_str(line))) }
+priv fn said(mut a: App) -> str { std.text.join(std.mem.take(mut a.out), "") }
+
+priv const READY: str = r#"{"ev":"auth","state":"ready","name":"Ana","id":"1@s.whatsapp.net"}"#
+priv const INVITE: str = "https://chat.whatsapp.com/J09KjwpGDIL2Zpw6MwoEBw?s=cl"
+
+test "an invite waits for WhatsApp, is asked about, and is joined only after yes" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        for answer in ["n", "y"] {
+            let a = App { now: 1000 }
+            a.follow(INVITE)
+            assert said(mut a) == ""
+            tell_app(mut a, READY)
+            assert said(mut a) == "{\"cmd\":\"invite\",\"code\":\"J09KjwpGDIL2Zpw6MwoEBw\",\"id\":\"link1\"}\n"
+            tell_app(mut a, r#"{"ev":"invite","for":"other","code":"X","title":"Not asked for"}"#)
+            assert a.over is .None
+            tell_app(mut a, r#"{"ev":"invite","for":"link1","code":"J09KjwpGDIL2Zpw6MwoEBw","title":"Readers","members":12}"#)
+            assert a.over is .Join(_)
+            assert said(mut a) == ""
+            a.key(if answer == "y" { 'y' } else { 'n' }, 0)
+            assert a.over is .None
+            if answer == "n" { assert said(mut a) == ""; continue }
+            assert said(mut a) == "{\"cmd\":\"join\",\"code\":\"J09KjwpGDIL2Zpw6MwoEBw\",\"id\":\"link2\"}\n"
+            tell_app(mut a, r#"{"ev":"chat","id":"r@g.us","title":"Readers","order":9}"#)
+            tell_app(mut a, r#"{"ev":"joined","for":"link2","chat":"r@g.us"}"#)
+            assert a.open == "r@g.us"
+            assert a.focus == .Chat
+        }
+    }
+}
+
+test "a group one is in opens at once, and one with an admin's yes does not" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = App { now: 1000 }
+        tell_app(mut a, READY)
+        a.follow(INVITE)
+        tell_app(mut a, r#"{"ev":"invite","for":"link1","code":"J09KjwpGDIL2Zpw6MwoEBw","title":"Readers","chat":"r@g.us"}"#)
+        assert a.over is .None
+        assert a.open == "r@g.us"
+        a.follow(INVITE)
+        tell_app(mut a, r#"{"ev":"joined","for":"link2"}"#)
+        assert a.note.contains("admin")
+    }
+}
+
+test "a link to a number opens the chat with its words, which are not sent" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = App { now: 1000 }
+        tell_app(mut a, READY)
+        a.follow("https://wa.me/15550100001?text=hello+you")
+        assert said(mut a).contains("\"query\":\"15550100001\",\"more\":true")
+        tell_app(mut a, r#"{"ev":"found","for":"link1","kind":"person","chat":"15550100001@s.whatsapp.net","title":"Budi"}"#)
+        tell_app(mut a, r#"{"ev":"find_done","for":"link1"}"#)
+        assert a.open == "15550100001@s.whatsapp.net"
+        assert a.draft.text == "hello you" && a.focus == .Input
+        assert a.outgoing.is_empty()
+        assert !said(mut a).contains("\"send\"")
+        // What was being written stays, and a chat that is here needs no asking.
+        a.follow("https://wa.me/15550100001?text=other")
+        assert a.draft.text == "hello you"
+        assert !said(mut a).contains("\"find\"")
+    }
+}
+
+test "a link goes to the wansui that runs, and to none when it is gone" {
+    provide { std.os.Libc, std.os.EpollSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("wansui-door")?
+        let path = std.path.join(dir.path(), "door")
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        // Left by one that ended badly.
+        let _ = try std.sys.write_text(path, "")
+        assert !hand_over(path, INVITE)
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
+        let d = Door.open(path, ep)
+        let none = d.take(mut buf)
+        let sent = hand_over(path, INVITE) && hand_over(path, "https://wa.me/15550100001")
+        let got = d.take(mut buf)
+        d.close()
+        let after = hand_over(path, INVITE)
+        dir.close()?
+        assert none.is_empty()
+        assert sent
+        assert got == ([INVITE, "https://wa.me/15550100001"])
+        assert !after
+    }
+}

@@ -1,0 +1,199 @@
+/// WhatsApp's own links, from the browser or a message: what they ask for, and the way to the wansui
+/// that runs.
+namespace wansui
+
+pub enum Wanted {
+    /// The code of an invite to a group.
+    Group(str)
+    /// A person's number in digits, and words to start the message with.
+    Person { phone: str, text: str }
+}
+
+/// A group that a link invites to.
+pub struct Invite { pub code: str, pub title: str, pub about: str = "", pub members: u64 = 0, pub asks: bool = false }
+
+/// What a link asks for, if it is one of WhatsApp's that can be opened here.
+pub fn wanted(link: str) -> Option<Wanted> {
+    let s = link.trim().clone()
+    let at = s.find("://") ?? return .None
+    let scheme = std.text.lower(s[..at])
+    let rest = s[at + 3..].clone()
+    rest = rest[..rest.find("#") ?? rest.len()].clone()
+    let cut = rest.find("?") ?? rest.len()
+    let query = if cut < rest.len() { rest[cut + 1..].clone() } else { "" }
+    let path: Vec<str> = []
+    for p in rest[..cut].clone().split("/") { if !p.is_empty() { path.push(p.clone()) } }
+    // The browser's whatsapp://send has no host; its links otherwise read like those of the web.
+    let host = match scheme { "whatsapp" => "whatsapp.com", "https" | "http" => if path.is_empty() { "" } else { std.text.lower(path[0]) }, _ => "" }
+    if scheme != "whatsapp" && !path.is_empty() { path = path.slice(1, path.len()) }
+    let first = path.get_cloned(0) ?? ""
+    match host {
+        "chat.whatsapp.com" => group(if first == "invite" { path.get_cloned(1) ?? "" } else { first })
+        "wa.me" => person(first, query)
+        "whatsapp.com" | "www.whatsapp.com" | "api.whatsapp.com" | "web.whatsapp.com" => match first {
+            "send" => person(value(query, "phone"), query)
+            "chat" | "accept" => group(value(query, "code"))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn group(code: str) -> Option<Wanted> {
+    if code.len() < 10 || code.len() > 64 { return .None }
+    for c in code.chars() {
+        let u: u32 = c
+        if !(u >= '0' && u <= '9' || u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z' || u == '-' || u == '_') { return .None }
+    }
+    .Some(.Group(code.clone()))
+}
+
+priv fn person(number: str, query: str) -> Option<Wanted> {
+    let phone = ""
+    for c in number.chars() {
+        let u: u32 = c
+        if u >= '0' && u <= '9' { phone.push(std.text.from_scalar(u)) } else if !(u == '+' || u == '-' || u == ' ' || u == '(' || u == ')') { return .None }
+    }
+    if phone.len() < 7 || phone.len() > 15 { return .None }
+    let text = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut text, value(query, "text"), true)
+    .Some(.Person { phone, text: text.to_str() ?? "" })
+}
+
+/// A value of a link's query, decoded; "" when it is missing or broken.
+priv fn value(query: str, key: str) -> str {
+    for p in query.split("&") {
+        let at = p.find("=") ?? continue
+        if p[..at] != key { continue }
+        let out = ""
+        return if (try std.enc.push_percent_decode_form(mut out, p[at + 1..])) is .Ok(_) { out } else { "" }
+    }
+    ""
+}
+
+// ---- in the app ----
+
+/// Goes where a link of WhatsApp's leads; before WhatsApp is connected, once it is.
+pub fn App.follow(mut a: App, link: str) {
+    let .Some(w) = wanted(link) else { a.say("wansui can't open this link"); return }
+    if !a.online || !(a.screen is .Main) { a.wanted = link.clone(); a.say("the link opens once WhatsApp is connected"); return }
+    a.wanted = ""
+    a.link_text = ""
+    let id = a.new_id("link")
+    a.link_id = id.clone()
+    match w {
+        .Group(code) => { a.say("asking about the group…"); a.tell(Command.new("invite").with("code", code).with("id", id)) }
+        .Person { phone, text } => {
+            a.link_text = text
+            let chat = "$phone@s.whatsapp.net"
+            if a.chat(chat) is .Some(_) { a.arrive(chat, ""); return }
+            a.say("looking for +$phone…")
+            a.tell(Command.new("find").with("query", phone).flag("more", true).with("id", id))
+        }
+    }
+}
+
+/// Opens a link of a message: WhatsApp's own here, others in the desktop's browser.
+pub fn App.visit(mut a: App, url: str) { if wanted(url) is .Some(_) { a.follow(url) } else { a.jobs.push(.Open(url.clone())) } }
+
+/// At the chat that a link led to.
+pub fn App.arrive(mut a: App, chat: str, title: str) {
+    a.link_id = ""
+    a.note = ""
+    let i = a.chat_or_new(chat)
+    if a.chats[i].title == chat && !title.is_empty() { a.chats[i].title = title.clone() }
+    a.over = .None
+    a.searching = false
+    a.in_archive = a.is_archived(chat)
+    a.row = chat.clone()
+    a.enter_chat(chat)
+    let text = std.mem.take(mut a.link_text)
+    if !text.is_empty() {
+        if a.draft.is_blank() && a.editing.is_empty() { a.draft = Draft.of(text); a.focus = .Input } else { a.say("your unsent text was kept, not the link's") }
+    }
+    if !a.window { let name = a.chats[i].title.clone(); a.jobs.push(.Notify("wansui", "$name is open")) }
+}
+
+pub fn App.hear_invite(mut a: App, v: Invite, chat: str) {
+    if !chat.is_empty() { a.arrive(chat, v.title); return }
+    a.link_id = ""
+    a.note = ""
+    a.over = .Join(v.clone())
+    if !a.window { a.jobs.push(.Notify("Join ${v.title}?", "wansui waits for your answer")) }
+}
+
+pub fn App.join(mut a: App, code: str) {
+    let id = a.new_id("link")
+    a.link_id = id.clone()
+    a.say("joining…")
+    a.tell(Command.new("join").with("code", code).with("id", id))
+}
+
+// ---- between two wansui ----
+
+/// Where the wansui that runs takes links from later ones.
+pub linear struct Door { priv path: str, priv fds: Vec<std.os.Fd> }
+
+/// Only for the one that has the lock: what is at `path` was left by one that is gone.
+pub fn Door.open(path: str, ep: i32) -> Door needs { std.os.Libc, std.os.EpollSys, std.sys.Fs } {
+    let d = Door { path: path.clone(), fds: Vec.new_linear<std.os.Fd>() }
+    let _ = try std.sys.Fs.remove(path)
+    if (try std.os.unix_listen_with_mode(path, 8, 0o600)) is .Ok(fd) {
+        let _ = try std.os.set_nonblocking(fd)
+        let _ = try std.os.EpollSys.epoll_ctl(ep, std.os.EPOLL_CTL_ADD, fd.borrow().raw_fd(), std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, 0))
+        d.fds.push_linear(move fd)
+    }
+    d
+}
+
+/// The links that came.
+pub fn Door.take(mut d: Door, mut buf: Vec<u8>) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if d.fds.len_linear() == 0 { return out }
+    while (try std.os.accept_nonblocking(d.fds[0])) is .Ok(c) {
+        let got = std.bytes.Bytes.new()
+        // It is sent right after connecting; one that says nothing is not waited for.
+        while got.len() < 65536 && std.os.term_poll(c.borrow().raw_fd(), 1, 200) > 0 {
+            let n = std.os.recv(c, mut buf) ?? 0
+            if n == 0 { break }
+            got.push_bytes(buf.view_of()[..n])
+        }
+        let _ = try std.os.close(move c)
+        let link = std.text.from_utf8_lossy(got.view_of())
+        if !link.is_empty() { out.push(link) }
+    }
+    out
+}
+
+pub fn Door.close(move d: Door) needs { std.os.Libc, std.sys.Fs } {
+    let Door { path, fds } = d
+    fds.drain_with({ move fd => { let _ = try std.os.close(move fd) } })
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Gives a link to the wansui that runs. Returns whether there is one that took it.
+pub fn hand_over(path: str, link: str) -> bool needs { std.os.Libc } {
+    let .Ok(fd) = try std.os.unix_connect(path) else { return false }
+    let sent = (try std.os.send_all(fd, std.bytes.of_str(link))) is .Ok(_)
+    let _ = try std.os.close(move fd)
+    sent
+}
+
+/// The command that runs `argv` in a new terminal window: the user's own terminal, else one that is here.
+pub fn in_terminal(argv: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = ["xdg-terminal-exec", "underterm", "kitty", "ghostty", "foot", "wezterm", "alacritty", "konsole", "gnome-terminal", "xterm"]
+    if std.sys.Env.var_non_empty("TERMINAL") is .Some(own) { let _ = try names.insert(0, own) }
+    for name in names {
+        let .Some(found) = std.sys.which(name, .BinaryOnly) else { continue }
+        let out: Vec<str> = [found]
+        match file_name(name) {
+            "xdg-terminal-exec" | "kitty" | "foot" => ()
+            "wezterm" => { out.push("start"); out.push("--") }
+            "gnome-terminal" => out.push("--")
+            _ => out.push("-e")
+        }
+        for s in argv { out.push(s.clone()) }
+        return .Some(out)
+    }
+    .None
+}

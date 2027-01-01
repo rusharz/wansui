@@ -45,6 +45,37 @@ mv -f -- "$tmp/uc-whatsapp" "$bin/uc-whatsapp"
 mv -f -- "$tmp/wansui" "$bin/wansui"
 echo "installed wansui and uc-whatsapp in $bin"
 
+# For the browser: the "Join Chat" and "Open app" buttons of WhatsApp's pages are whatsapp: links.
+apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+mkdir -p -- "$apps"
+# xdg-open does not understand quotes on desktops it doesn't know, so they are only put where needed.
+# In them, \ " ` and $ need two backslashes in this file, \ itself four, and % is doubled.
+case $bin in
+    *[!A-Za-z0-9/._+-]*) exe=\"$(printf '%s' "$bin/wansui" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')\" ;;
+    *) exe=$bin/wansui ;;
+esac
+cat >"$tmp/wansui.desktop" <<END
+[Desktop Entry]
+Type=Application
+Name=wansui
+Comment=WhatsApp in the terminal
+Exec=$exe --open %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/whatsapp;
+END
+mv -f -- "$tmp/wansui.desktop" "$apps/wansui.desktop"
+if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$apps" || true; fi
+if command -v xdg-mime >/dev/null; then
+    now=$(xdg-mime query default x-scheme-handler/whatsapp || true)
+    case $now in
+        wansui.desktop) ;;
+        "") xdg-mime default wansui.desktop x-scheme-handler/whatsapp || true ;;
+        *) echo "WhatsApp links from the browser open in ${now%.desktop}. To open them in wansui:"
+           echo "    xdg-mime default wansui.desktop x-scheme-handler/whatsapp" ;;
+    esac
+fi
+
 for tool in "mpv:sound and video" "notify-send:notifications" "xdg-open:opening links and files"; do
     command -v "${tool%%:*}" >/dev/null || echo "optional: ${tool%%:*} is not here (${tool#*:})"
 done

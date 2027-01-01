@@ -352,6 +352,8 @@ type command struct {
 	Emoji   string `json:"emoji"`
 	On      *bool  `json:"on"`
 	Query   string `json:"query"`
+	// of a group's invite link
+	Code string `json:"code"`
 	// people picked with @: the text put in the line, and who
 	Mentions []mention `json:"mentions"`
 }
@@ -458,6 +460,10 @@ func main() {
 			emit(map[string]any{"ev": "reaction_choices", "for": c.Message, "emojis": []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}})
 		case "info":
 			a.cmdInfo(c.Chat)
+		case "invite":
+			go a.cmdInvite(c.Code, c.ID)
+		case "join":
+			go a.cmdJoin(c.Code, c.ID)
 		case "members":
 			go a.cmdMembers(c.Chat, c.Query)
 		case "stickers", "sticker_set", "custom_emoji":

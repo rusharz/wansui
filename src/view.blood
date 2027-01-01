@@ -598,6 +598,18 @@ priv fn App.draw_over(mut a: App, mut g: terminal.Grid) {
             put(mut g, r.x, r.y, r.w, "Unlink this computer from WhatsApp?", ink(PLAIN, true, FIELD))
             put(mut g, r.x, r.y + 1, r.w, "y yes  any other key no", ink(DIM, false, FIELD))
         }
+        .Join(v) => {
+            let w = std.num.min(60, less(g.cols, 4))
+            let about = wrapped(v.about, w)
+            let n = std.num.min(about.len(), 5)
+            let r = panel(mut g, w, n + 4)
+            let many = if v.members > 0 { "${v.members} members" } else { "a group" }
+            put(mut g, r.x, r.y, r.w, "Join this group?", ink(PLAIN, true, FIELD))
+            put_fit(mut g, r.x, r.y + 1, r.w, v.title, ink(ACCENT, true, FIELD))
+            put_fit(mut g, r.x, r.y + 2, r.w, if v.asks { "$many, an admin has to let you in" } else { many }, ink(DIM, false, FIELD))
+            for k in 0..std.num.min(n, less(r.h, 4)) { put_fit(mut g, r.x, r.y + 3 + k, r.w, about[k], ink(PLAIN, false, FIELD)) }
+            if r.h > 0 { put(mut g, r.x, r.y + r.h - 1, r.w, "y yes  any other key no", ink(DIM, false, FIELD)) }
+        }
         .Links(urls) => {
             let n = std.num.min(urls.len(), 9)
             let r = panel(mut g, less(g.cols, 12), n)
