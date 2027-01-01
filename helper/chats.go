@@ -290,6 +290,7 @@ func (a *app) onReady() {
 		ctx, cancel := ctx15()
 		defer cancel()
 		a.goOnline()
+		go a.syncMissing(cli)
 		groups, err := cli.GetJoinedGroups(ctx)
 		if err != nil {
 			a.log.Warnf("groups: %v", err)
