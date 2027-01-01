@@ -106,10 +106,11 @@ func (a *app) mentionName(j types.JID) string {
 	name := a.personName(c.String())
 	if c != j && name == "+"+c.User {
 		if n := a.personName(j.String()); n != j.User {
-			return n
+			name = n
 		}
 	}
-	return name
+	// (a space at its end would be cut off with the end of the message)
+	return strings.TrimSpace(name)
 }
 
 var mentionMark = regexp.MustCompile(`@[0-9]+`)
@@ -750,39 +751,51 @@ type mention struct {
 	ID   string `json:"id"`
 }
 
-// withMentions turns each picked "@Name" (in order) into WhatsApp's
-// "@<number>", and lists who is mentioned.
+// withMentions turns each picked "@Name" into WhatsApp's "@<number>", and
+// lists who is mentioned. Where several names fit, as "@Ana" and "@Ana Lee",
+// it is the longest; of two people with one name, the first in ms comes first.
 func withMentions(txt string, ms []mention) (string, []string) {
 	var out strings.Builder
 	var jids []string
-	rest := txt
-	for _, m := range ms {
-		j, ok := jidOf(m.ID)
-		if m.Text == "" || !ok {
+	left := slices.Clone(ms)
+	for txt != "" {
+		at, who := -1, types.JID{}
+		for i, m := range left {
+			if len(m.Text) < 2 || !strings.HasPrefix(txt, m.Text) || (at >= 0 && len(m.Text) <= len(left[at].Text)) {
+				continue
+			}
+			if j, ok := jidOf(m.ID); ok {
+				at, who = i, j
+			}
+		}
+		if at < 0 {
+			out.WriteByte(txt[0])
+			txt = txt[1:]
 			continue
 		}
-		i := strings.Index(rest, m.Text)
-		if i < 0 {
-			continue
-		}
-		out.WriteString(rest[:i])
-		out.WriteString("@" + j.User)
-		rest = rest[i+len(m.Text):]
-		jids = append(jids, j.String())
+		out.WriteString("@" + who.User)
+		jids = append(jids, who.String())
+		txt = txt[len(left[at].Text):]
+		left = slices.Delete(left, at, at+1)
 	}
-	out.WriteString(rest)
 	return out.String(), jids
+}
+
+// mentioning: ci (nil when there is none yet) with who is mentioned.
+func mentioning(ci *waE2E.ContextInfo, jids []string) *waE2E.ContextInfo {
+	if ci == nil {
+		if len(jids) == 0 {
+			return nil
+		}
+		ci = &waE2E.ContextInfo{}
+	}
+	ci.MentionedJID = jids
+	return ci
 }
 
 func (a *app) cmdSend(chat, txt, replyTo string, ms []mention, id string) {
 	txt, jids := withMentions(txt, ms)
-	ci := a.replyContext(chat, replyTo)
-	if len(jids) > 0 {
-		if ci == nil {
-			ci = &waE2E.ContextInfo{}
-		}
-		ci.MentionedJID = jids
-	}
+	ci := mentioning(a.replyContext(chat, replyTo), jids)
 	if ci != nil {
 		a.send(chat, &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(txt), ContextInfo: ci}}, id)
 		return
@@ -815,10 +828,19 @@ func (a *app) cmdMembers(chat, query string) {
 	} else {
 		ids = []string{j.ToNonAD().String()}
 	}
+	emit(map[string]any{"ev": "members", "chat": chat, "query": query, "people": a.peopleNamed(ids, query)})
+}
+
+// peopleNamed: up to 20 of ids whose name, as an @mention shows it, has query.
+func (a *app) peopleNamed(ids []string, query string) []map[string]any {
 	q := strings.ToLower(query)
 	people := []map[string]any{}
 	for _, id := range ids {
-		name := a.personName(id)
+		j, ok := jidOf(id)
+		if !ok {
+			continue
+		}
+		name := a.mentionName(j)
 		if q != "" && !strings.Contains(strings.ToLower(name), q) {
 			continue
 		}
@@ -827,10 +849,10 @@ func (a *app) cmdMembers(chat, query string) {
 			break
 		}
 	}
-	emit(map[string]any{"ev": "members", "chat": chat, "query": query, "people": people})
+	return people
 }
 
-func (a *app) cmdSendFile(chat, path, caption, replyTo, id string) {
+func (a *app) cmdSendFile(chat, path, caption, replyTo string, ms []mention, id string) {
 	cli := a.client()
 	if cli == nil {
 		emitErrFor(id, "not connected")
@@ -862,7 +884,8 @@ func (a *app) cmdSendFile(chat, path, caption, replyTo, id string) {
 		emitErrFor(id, "upload failed: %v", err)
 		return
 	}
-	ci := a.replyContext(chat, replyTo)
+	caption, jids := withMentions(caption, ms)
+	ci := mentioning(a.replyContext(chat, replyTo), jids)
 	n := uint64(len(data))
 	m := &waE2E.Message{}
 	switch kind {
@@ -906,7 +929,7 @@ func (a *app) cmdRead(chat, id string) {
 	}()
 }
 
-func (a *app) cmdEdit(chat, id, txt string) {
+func (a *app) cmdEdit(chat, id, txt string, picked []mention) {
 	cli := a.client()
 	r, ok := a.store.getMsg(chat, id)
 	j, okj := jidOf(chat)
@@ -914,13 +937,14 @@ func (a *app) cmdEdit(chat, id, txt string) {
 		emitErr("can't change that message")
 		return
 	}
-	// the names shown for its mentions, back to WhatsApp's numbers
+	// the names shown for its mentions, and those picked now, back to
+	// WhatsApp's numbers
 	_, ms := a.named(text(r.msg), mentionsOf(r.msg))
-	txt, jids := withMentions(txt, ms)
+	txt, jids := withMentions(txt, append(ms, picked...))
 	var content *waE2E.Message
 	if kindOf(r.msg) != "" || unwrap(r.msg).GetDocumentMessage() != nil {
 		content = proto.Clone(unwrap(r.msg)).(*waE2E.Message)
-		if !withCaption(content, txt) {
+		if !withCaption(content, txt, jids) {
 			emitErr("this message can't be changed")
 			return
 		}

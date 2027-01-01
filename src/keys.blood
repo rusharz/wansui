@@ -592,24 +592,25 @@ pub fn App.send(mut a: App) {
     let chat = a.open.clone()
     let text = a.draft.text.trim().clone()
     if text.is_empty() && a.attached.is_empty() { return }
+    let people = mentioned(text, a.mentions)
     if !a.editing.is_empty() {
         let id = std.mem.take(mut a.editing)
-        a.tell(Command.new("edit").with("chat", chat).with("message", id).with("text", text))
+        a.tell(Command.new("edit").with("chat", chat).with("message", id).with("text", text).mentions(people))
         a.draft = Draft {}
+        a.mentions = []
         return
     }
     let id = a.new_id("send")
     let reply = std.mem.take(mut a.reply_to)
     if a.attached.is_empty() {
-        let people = mentioned(text, a.mentions)
         let line = Command.new("send").with("id", id).with("chat", chat).with("text", text).with("reply_to", reply).mentions(people).line()
         a.out.push(line.clone())
-        a.outgoing.push(Outgoing { id, chat, text, reply_to: reply, line })
+        a.outgoing.push(Outgoing { id, chat, text, mentions: people, reply_to: reply, line })
     } else {
         let path = std.mem.take(mut a.attached)
-        let line = Command.new("send_file").with("id", id).with("chat", chat).with("path", path).with("caption", text).with("reply_to", reply).line()
+        let line = Command.new("send_file").with("id", id).with("chat", chat).with("path", path).with("caption", text).with("reply_to", reply).mentions(people).line()
         a.out.push(line.clone())
-        a.outgoing.push(Outgoing { id, chat, text, file: path, reply_to: reply, line })
+        a.outgoing.push(Outgoing { id, chat, text, mentions: people, file: path, reply_to: reply, line })
     }
     a.draft = Draft {}
     a.mentions = []

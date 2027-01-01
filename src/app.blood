@@ -66,6 +66,7 @@ pub struct Outgoing {
     pub chat: str
     /// The message, or the caption of the file.
     pub text: str
+    pub mentions: Vec<Person> = []
     pub file: str = ""
     pub reply_to: str = ""
     /// The command, to give it again.
@@ -265,15 +266,16 @@ pub fn App.helper_gone(mut a: App) {
 
 /// A text that was not sent goes back to where it was written, before what is there now.
 priv fn App.give_back(mut a: App, i: u64) {
-    let Outgoing { id, chat, text, file, reply_to, .. } = a.outgoing[i].clone()
+    let Outgoing { id, chat, text, mentions, file, reply_to, .. } = a.outgoing[i].clone()
     a.outgoing.retain { o => o.id != id }
     if a.open == chat && a.editing.is_empty() {
         if a.attached.is_empty() { a.attached = file }
         if a.reply_to.is_empty() { a.reply_to = reply_to }
     }
     if text.is_empty() { return }
-    if a.open == chat { a.draft = Draft.of(if a.draft.is_blank() { text } else { "$text\n${a.draft.text}" }); return }
-    if a.chat(chat) is .Some(k) { let old = a.chats[k].draft.clone(); a.chats[k].draft = if old.is_empty() { text } else { "$text\n$old" } }
+    // Before those picked since, as the text goes before what was written since.
+    if a.open == chat { for p in a.mentions { mentions.push(p.clone()) }; a.mentions = mentions; a.draft = Draft.of(if a.draft.is_blank() { text } else { "$text\n${a.draft.text}" }); return }
+    if a.chat(chat) is .Some(k) { for p in a.chats[k].mentions { mentions.push(p.clone()) }; a.chats[k].mentions = mentions; let old = a.chats[k].draft.clone(); a.chats[k].draft = if old.is_empty() { text } else { "$text\n$old" } }
 }
 
 priv fn App.failed(mut a: App, text: str, answers: str) {
@@ -424,6 +426,7 @@ pub fn App.show(mut a: App, id: str) {
     if a.open == id { return }
     if a.current() is .Some(i) {
         a.chats[i].draft = a.draft.text.clone()
+        a.chats[i].mentions = std.mem.take(mut a.mentions)
         a.chats[i].new_from = ""
         // A long chat gives most of its messages back.
         if a.chats[i].messages.len() > 300 && !a.chats[i].part {
@@ -434,6 +437,7 @@ pub fn App.show(mut a: App, id: str) {
     }
     a.open = id.clone()
     a.draft = if a.current() is .Some(i) { Draft.of(a.chats[i].draft) } else { Draft {} }
+    a.mentions = if a.current() is .Some(i) { a.chats[i].mentions.clone() } else { [] }
     a.picked = ""
     a.scroll = 0
     a.tail = ""
@@ -443,7 +447,6 @@ pub fn App.show(mut a: App, id: str) {
     a.editing = ""
     a.attached = ""
     a.path = .None
-    a.mentions = []
     a.suggested = []
     a.context = []
     a.load_at = .Some(a.now + 150)

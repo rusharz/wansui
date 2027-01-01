@@ -447,7 +447,7 @@ func main() {
 			texts <- func() { a.cmdSend(c.Chat, c.Text, c.ReplyTo, c.Mentions, c.ID) }
 		case "send_file":
 			caption, _ := c.Caption.(string)
-			go a.cmdSendFile(c.Chat, c.Path, caption, c.ReplyTo, c.ID)
+			go a.cmdSendFile(c.Chat, c.Path, caption, c.ReplyTo, c.Mentions, c.ID)
 		case "read":
 			a.cmdRead(c.Chat, c.Message)
 		case "download":
@@ -459,7 +459,7 @@ func main() {
 				emit(ev)
 			}
 		case "edit":
-			go a.cmdEdit(c.Chat, c.Message, c.Text)
+			go a.cmdEdit(c.Chat, c.Message, c.Text, c.Mentions)
 		case "delete":
 			go a.cmdDelete(c.Chat, c.Message)
 		case "react":

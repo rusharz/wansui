@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
@@ -142,6 +144,69 @@ func TestMentionsBecomeNumbers(t *testing.T) {
 	}
 	if len(jids) != 2 || jids[0] != "15550100001@s.whatsapp.net" || jids[1] != "12345@lid" {
 		t.Fatalf("jids %v", jids)
+	}
+}
+
+func TestMentionsOfOverlappingNames(t *testing.T) {
+	ana, lee, other := mention{"@Ana", "1@lid"}, mention{"@Ana Lee", "2@lid"}, mention{"@Ana", "3@lid"}
+	for _, c := range []struct {
+		txt, want string
+		ms        []mention
+		jids      string
+	}{
+		{"@Ana Lee and @Ana", "@2 and @1", []mention{ana, lee}, "2@lid 1@lid"},
+		{"@Ana and @Ana Lee", "@1 and @2", []mention{lee, ana}, "1@lid 2@lid"},
+		{"é @Ana @Ana @Ana", "é @1 @3 @Ana", []mention{ana, other}, "1@lid 3@lid"},
+		{"no one", "no one", []mention{ana}, ""},
+	} {
+		if got, jids := withMentions(c.txt, c.ms); got != c.want || strings.Join(jids, " ") != c.jids {
+			t.Errorf("%q: %q %v", c.txt, got, jids)
+		}
+	}
+}
+
+func TestCaptionKeepsItsAnswerAndMentions(t *testing.T) {
+	m := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("q"), MentionedJID: []string{ann}}}}
+	if !withCaption(m, "hi @2", []string{"2@lid"}) || replyOf(m).GetStanzaID() != "q" || strings.Join(mentionsOf(m), " ") != "2@lid" {
+		t.Fatalf("%v", m)
+	}
+}
+
+// Groups list people by their hidden id, the address book by their number.
+func TestPeopleToMentionHaveTheirSavedNames(t *testing.T) {
+	a := testApp(t)
+	ctx := context.Background()
+	if err := a.open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.cont.Close() })
+	me := types.NewJID("15550100009", types.DefaultUserServer)
+	a.dev.ID = &me
+	a.dev.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := a.dev.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hidden, number := types.NewJID("777", types.HiddenUserServer), types.NewJID("15550100001", types.DefaultUserServer)
+	stranger := types.NewJID("888", types.HiddenUserServer)
+	for _, err := range []error{
+		a.dev.LIDs.PutLIDMapping(ctx, hidden, number),
+		a.dev.Contacts.PutContactName(ctx, number, "Ann", "Ann from work"),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for j, n := range map[types.JID]string{hidden: "xX_ann_Xx", stranger: "Bob "} {
+		if _, _, err := a.dev.Contacts.PutPushName(ctx, j, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := a.peopleNamed([]string{hidden.String(), stranger.String()}, "")
+	if len(got) != 2 || got[0]["name"] != "Ann from work" || got[0]["id"] != "777@lid" || got[1]["name"] != "Bob" {
+		t.Fatalf("%v", got)
+	}
+	if got := a.peopleNamed([]string{hidden.String(), stranger.String()}, "WORK"); len(got) != 1 {
+		t.Fatalf("by the saved name: %v", got)
 	}
 }
 

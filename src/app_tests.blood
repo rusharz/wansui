@@ -350,3 +350,48 @@ test "a sticker's sound is played and stopped" {
         assert a.over is .Picture("m5")
     }
 }
+
+priv fn tagging() -> App needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let a = started()
+    a.pick(0)
+    press(mut a, "\ni@an")
+    hear(mut a, [r#"{"ev":"members","chat":"g@g.us","query":"an","people":[{"id":"7@lid","name":"Ana Lee"}]}"#])
+    press(mut a, "\n")
+    assert a.open == "g@g.us" && a.draft.text == "@Ana Lee "
+    a.out = []
+    a
+}
+const TAGGED: str = "\"mentions\":[{\"text\":\"@Ana Lee\",\"id\":\"7@lid\"}]"
+
+test "who is tagged goes with a text, a caption and a change" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = tagging()
+        press(mut a, "hi\n")
+        assert asked(mut a, TAGGED) && a.mentions.is_empty()
+        let b = tagging()
+        b.attached = "/a.png"
+        press(mut b, "look\n")
+        assert asked(mut b, TAGGED)
+        let c = tagging()
+        c.editing = "m1"
+        press(mut c, "hi\n")
+        assert asked(mut c, TAGGED) && c.mentions.is_empty()
+    }
+}
+
+test "who is tagged stays with a draft and with a text that was not sent" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemEnv } {
+        let a = tagging()
+        a.show("b@s.whatsapp.net")
+        assert a.mentions.is_empty()
+        a.show("g@g.us")
+        a.focus = .Input
+        press(mut a, "hi\n")
+        assert asked(mut a, TAGGED)
+        let id = a.outgoing[0].id.clone()
+        hear(mut a, ["{\"ev\":\"error\",\"for\":\"$id\",\"text\":\"not sent\"}"])
+        assert a.draft.text == "@Ana Lee hi"
+        press(mut a, "\n")
+        assert asked(mut a, TAGGED)
+    }
+}

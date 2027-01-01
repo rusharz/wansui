@@ -396,15 +396,18 @@ func ext(mime, def string) string {
 }
 
 // A caption changed in a media message (for editing it).
-func withCaption(m *waE2E.Message, caption string) bool {
+func withCaption(m *waE2E.Message, caption string, jids []string) bool {
 	m = unwrap(m)
 	switch {
 	case m.GetImageMessage() != nil:
-		m.GetImageMessage().Caption = &caption
+		x := m.GetImageMessage()
+		x.Caption, x.ContextInfo = &caption, mentioning(x.ContextInfo, jids)
 	case m.GetVideoMessage() != nil:
-		m.GetVideoMessage().Caption = &caption
+		x := m.GetVideoMessage()
+		x.Caption, x.ContextInfo = &caption, mentioning(x.ContextInfo, jids)
 	case m.GetDocumentMessage() != nil:
-		m.GetDocumentMessage().Caption = &caption
+		x := m.GetDocumentMessage()
+		x.Caption, x.ContextInfo = &caption, mentioning(x.ContextInfo, jids)
 	default:
 		return false
 	}

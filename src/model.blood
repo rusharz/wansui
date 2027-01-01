@@ -78,6 +78,8 @@ pub struct Chat {
     pub about: str = ""
     pub members: u64 = 0
     pub draft: str = ""
+    /// The people picked with @ in the draft.
+    pub mentions: Vec<Person> = []
 }
 
 pub fn Chat.is_group(c: Chat) -> bool { c.id.ends_with("@g.us") }
