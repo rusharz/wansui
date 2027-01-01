@@ -149,6 +149,7 @@ pub fn App.key(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Env 
     if a.searching && a.focus == .List { a.search_key(code, mods); return }
     if code == '?' { a.over = .Help; a.help_top = 0; return }
     if code == 'w' && !ctrl(mods) { a.layout = (a.layout + 1) % 3; a.jobs.push(.SaveSettings); return }
+    if code == 'm' && !ctrl(mods) { a.mute(); return }
     if code == 'b' && !ctrl(mods) {
         a.blur = match a.blur { .Off => .Messages, .Messages => .All, .All => .Off }
         a.say(match a.blur { .Off => "list: nothing blurred", .Messages => "list: messages blurred", .All => "list: messages, names and photos blurred" })

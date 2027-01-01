@@ -33,6 +33,7 @@ pub enum Event {
     Invited { invite: Invite, chat: str, answers: str }
     /// `chat` is empty while an admin has to agree.
     Joined { chat: str, answers: str }
+    Muted { chat: str, on: bool }
     Other
 }
 
@@ -160,6 +161,7 @@ pub fn read_event(line: [u8]) -> Event needs { std.sys.Clock } {
         "find_done" => .FindDone { answers, note: shown_at(v, "note") }
         "invite" => .Invited { invite: Invite { code: text_at(v, "code"), title: shown_at(v, "title").replace("\n", " "), about: shown_at(v, "about"), members: count_at(v, "members"), asks: flag_at(v, "asks") }, chat, answers }
         "joined" => .Joined { chat, answers }
+        "muted" => .Muted { chat, on: flag_at(v, "on") }
         _ => .Other
     }
 }

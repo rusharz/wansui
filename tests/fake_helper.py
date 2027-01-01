@@ -52,6 +52,7 @@ unread = {ANA: 2, FAM: 0, SARI: 0, WORK: 3}
 sent = 0
 name = "Me"
 pinned, archived, about, members = ["999@lid"], [WORK], {}, {FAM: 12}
+muted = {FAM: now + 3600}
 pictures = {
     "sunset": (480, 300, lambda x, y: (int(250 - 90 * y), int(170 - 130 * y), int(60 + 100 * y)) if (x - .5) ** 2 * 2.5 + (y - .5) ** 2 > .02 else (255, 240, 170)),
     "p:ana": (96, 96, lambda x, y: (int(60 + 150 * x), 90, int(220 - 100 * y))),
@@ -69,7 +70,7 @@ def chat(id):
 
 
 def marks():
-    """The table whatsmeow keeps: Sari, under a hidden id, is pinned; the office is archived."""
+    """The table whatsmeow keeps: Sari, under a hidden id, is pinned; the office is archived; the family is muted for an hour."""
     db = sqlite3.connect(os.path.join(here, "wa.db"))
     db.executescript("""
         CREATE TABLE IF NOT EXISTS whatsmeow_chat_settings (our_jid TEXT, chat_jid TEXT, muted_until BIGINT NOT NULL DEFAULT 0,
@@ -77,7 +78,7 @@ def marks():
         CREATE TABLE IF NOT EXISTS whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE NOT NULL);
         INSERT OR REPLACE INTO whatsmeow_lid_map VALUES ('999', '628222');
         DELETE FROM whatsmeow_chat_settings;""")
-    db.executemany("INSERT INTO whatsmeow_chat_settings VALUES ('me', ?, 0, ?, ?)", [(c, True, False) for c in pinned] + [(c, False, True) for c in archived])
+    db.executemany("INSERT INTO whatsmeow_chat_settings VALUES ('me', ?, ?, ?, ?)", [(c, muted.get(c, 0), c in pinned, c in archived) for c in {*pinned, *archived, *muted}])
     db.commit()
     db.close()
 
@@ -132,6 +133,10 @@ for line in sys.stdin:
         say("reactions", chat=c["chat"], message=c["message"], reactions=m["reactions"])
     elif cmd == "members":
         say("members", chat=c["chat"], query=c.get("query", ""), people=[dict(id="b@s", name="Budi"), dict(id="s@s", name="Sari")])
+    elif cmd == "mute":
+        muted[c["chat"]] = -1 if c["on"] else 0
+        marks()
+        say("muted", chat=c["chat"], on=c["on"])
     elif cmd == "invite":
         if c["code"] == "MemberAlready00":
             say("invite", code=c["code"], title=titles[FAM], chat=FAM, **{"for": c["id"]})

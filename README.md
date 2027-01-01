@@ -6,7 +6,7 @@ remake of [underchat](https://github.com/tarilka0gg/underchat).
 Chats with unread counts, pictures (real pixels in kitty, Ghostty and underterm, half blocks elsewhere),
 answers, reactions, editing, deleting, @mentions, files, voice messages, moving stickers and those with
 sound, search, notifications,
-typing and online state, the pinned and archived chats of your phone, and a blur for the
+typing and online state, the pinned, archived and muted chats of your phone (`m` mutes one there too), and a blur for the
 chat list (`b`). `?` shows every key.
 
 ![wansui showing a group chat with a photo, reactions, a voice message and a poll](docs/screenshot.png)
@@ -21,7 +21,7 @@ It builds two programs and puts them in `~/.local/bin` (or in `$BIN`). It needs 
 
 - **wansui** is all of the app, in Blood.
 - **uc-whatsapp**, in `helper/`, is underchat's own helper, changed to show names in @mentions,
-  to give stickers their sound and to join groups by link. It does WhatsApp's encryption
+  to give stickers their sound, to join groups by link and to mute chats. It does WhatsApp's encryption
   and protocol, through the Go library [whatsmeow](https://github.com/tulir/whatsmeow).
 
 wansui looks for the helper in `$WANSUI_HELPER`, then beside itself, then in the `PATH`.
@@ -89,7 +89,7 @@ With `FAKE_DEMO=1` too, it has the chats of the screenshot.
 | `model` `wire` | chats and messages; the helper's JSON lines |
 | `app` `keys` `draft` | the state and what changes it. They only ask for outside work. |
 | `talk` `view` `pictures` `moving` `qr` | drawing |
-| `phone` `table` | pinned and archived chats, read from a copy of the helper's database |
+| `phone` `table` | pinned, archived and muted chats, read from a copy of the helper's database |
 | `visit` | WhatsApp's links, and the way from a later wansui to the one that runs |
 | `link` `desktop` `main` | the helper process, the desktop, the loop |
 

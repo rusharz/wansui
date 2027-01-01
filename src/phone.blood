@@ -1,11 +1,16 @@
-/// What the phone says of its chats that the helper does not pass on: which are pinned and which
-/// are archived. whatsmeow, inside the helper, keeps both in its own database.
+/// What the phone says of its chats that the helper does not pass on: which are pinned, archived
+/// and muted. whatsmeow, inside the helper, keeps that in its own database.
 ///
 /// Only bytes read from the file are looked at, never the file as a database: opening that could
 /// take locks the helper needs, and it holds the login.
 namespace wansui
 
-pub struct Marks { pub pinned: Set<str> = [], pub archived: Set<str> = [] }
+pub struct Marks {
+    pub pinned: Set<str> = []
+    pub archived: Set<str> = []
+    /// Until when, in Unix seconds; -1 is for good.
+    pub muted: Map<str, i64> = []
+}
 
 pub struct Phone { priv path: str, priv seen: i64 = -1, priv next: u64 = 0 }
 
@@ -44,7 +49,8 @@ pub fn read_marks(bytes: [u8]) -> Option<Marks> {
     for r in settings {
         if r.len() < 5 { return .None }
         let (pinned, archived) = (r[3] == "1", r[4] == "1")
-        if !pinned && !archived { continue }
+        let muted = std.num.parse_i64(r[2]) ?? 0
+        if !pinned && !archived && muted == 0 { continue }
         let ids: Vec<str> = [r[1].clone()]
         // People may be kept under a hidden id; the helper names their chats by phone number.
         if r[1].ends_with("@lid") {
@@ -54,6 +60,7 @@ pub fn read_marks(bytes: [u8]) -> Option<Marks> {
         for id in ids {
             if pinned { out.pinned.insert(id.clone()) }
             if archived { out.archived.insert(id.clone()) }
+            if muted != 0 { out.muted.insert(id.clone(), muted) }
         }
     }
     .Some(out)
